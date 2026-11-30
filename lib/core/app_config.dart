@@ -10,6 +10,10 @@ class AppConfig {
   /// New-sensor heating / calibration window (sensor needs ~2 hours).
   static const int sensorWarmupMinutes = 120;
 
+  /// BLE bind gate (0xE1 mV). Must stay at/under runtime low-battery (~2300);
+  /// 2800 was rejecting healthy transmitters that read ~2500–2600 mV.
+  static const int minBatteryMv = 2300;
+
   static const String defaultLanguage = String.fromEnvironment(
     'APP_DEFAULT_LANGUAGE',
     defaultValue: 'English',

@@ -27,10 +27,19 @@ class AppController extends ChangeNotifier {
   /// Home + History listen here so profile/report notifies do not rebuild charts.
   final ValueNotifier<int> telemetryRevision = ValueNotifier(0);
 
+  /// Bumped when global busy / loading overlay should show or hide.
+  /// Keeps MainShell off the glucose notify path.
+  final ValueNotifier<int> busyRevision = ValueNotifier(0);
+
   void _bumpSession() => sessionRevision.value++;
   void _bumpTelemetry() => telemetryRevision.value++;
+  void _bumpBusy() => busyRevision.value++;
 
   bool loading = true;
+  int _busyDepth = 0;
+
+  /// True while bootstrap `_run` or an explicit [withBusy] fetch is in flight.
+  bool get isAppBusy => loading || _busyDepth > 0;
   bool authenticated = false;
   bool sdkReady = false;
   String? error;
@@ -41,6 +50,38 @@ class AppController extends ChangeNotifier {
   GlucoseSample? latest;
   /// Phone clock when the last live BLE glucose packet arrived.
   DateTime? lastLiveAt;
+
+  /// Home "Your glucose" card: update at most every [_homeLiveDisplayInterval]
+  /// unless the user taps reload ([refreshLiveGlucose] forces an update).
+  /// [latest] still tracks every BLE minute for alerts, upload, and history.
+  static const _homeLiveDisplayInterval = Duration(minutes: 5);
+  GlucoseSample? _homeDisplayedSample;
+  DateTime? _homeDisplayedAt;
+
+  /// Sample shown on the Home live reading card (5‑min cadence or reload).
+  GlucoseSample? get homeDisplayedLatest =>
+      _homeDisplayedSample ?? latest;
+
+  void _clearHomeDisplayed() {
+    _homeDisplayedSample = null;
+    _homeDisplayedAt = null;
+  }
+
+  /// Publishes a value to the Home live card. [force] bypasses the 5‑min gate
+  /// (used by manual reload / instant 0xD4 pull). Returns true if UI changed.
+  bool _maybeUpdateHomeDisplay(GlucoseSample sample, {bool force = false}) {
+    if (sample.value == null) return false;
+    final now = DateTime.now();
+    if (!force &&
+        _homeDisplayedAt != null &&
+        now.difference(_homeDisplayedAt!) < _homeLiveDisplayInterval) {
+      return false;
+    }
+    _homeDisplayedSample = sample;
+    _homeDisplayedAt = now;
+    return true;
+  }
+
   List<GlucoseSample> history = [];
   List<ScanDevice> scanResults = [];
   String progressText = '';
@@ -313,6 +354,7 @@ class AppController extends ChangeNotifier {
   Future<void> initialize() async {
     loading = true;
     _bumpSession();
+    _bumpBusy();
     notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -336,7 +378,7 @@ class AppController extends ChangeNotifier {
         config: const SdkConfig(
           logLevel: LogLevel.info,
           foregroundNotice: 'Circle glucose monitoring is active',
-          minBatteryMv: 2800,
+          minBatteryMv: AppConfig.minBatteryMv,
           warmupMinutes: AppConfig.sensorWarmupMinutes,
         ),
       );
@@ -359,6 +401,7 @@ class AppController extends ChangeNotifier {
     } finally {
       loading = false;
       _bumpSession();
+      _bumpBusy();
       notifyListeners();
       unawaited(_hydrateSecondary());
     }
@@ -996,6 +1039,7 @@ class AppController extends ChangeNotifier {
   Future<String?> verifyResetCode(String email, String code) async {
     loading = true;
     error = null;
+    _bumpBusy();
     notifyListeners();
     try {
       final res = await api.verifyResetCode(
@@ -1008,6 +1052,7 @@ class AppController extends ChangeNotifier {
       rethrow;
     } finally {
       loading = false;
+      _bumpBusy();
       notifyListeners();
     }
   }
@@ -1046,6 +1091,7 @@ class AppController extends ChangeNotifier {
       wear = null;
       history = [];
       latest = null;
+      _clearHomeDisplayed();
       _bumpSession();
     });
   }
@@ -1060,6 +1106,7 @@ class AppController extends ChangeNotifier {
       wear = null;
       history = [];
       latest = null;
+      _clearHomeDisplayed();
       deviceStatus = null;
       activeSensor = null;
       activeDevice = null;
@@ -1361,7 +1408,7 @@ class AppController extends ChangeNotifier {
           config: const SdkConfig(
             logLevel: LogLevel.info,
             foregroundNotice: 'Circle glucose monitoring is active',
-            minBatteryMv: 2800,
+            minBatteryMv: AppConfig.minBatteryMv,
             warmupMinutes: AppConfig.sensorWarmupMinutes,
           ),
         );
@@ -1386,7 +1433,7 @@ class AppController extends ChangeNotifier {
           config: const SdkConfig(
             logLevel: LogLevel.info,
             foregroundNotice: 'Circle glucose monitoring is active',
-            minBatteryMv: 2800,
+            minBatteryMv: AppConfig.minBatteryMv,
             warmupMinutes: AppConfig.sensorWarmupMinutes,
           ),
         );
@@ -1413,7 +1460,7 @@ class AppController extends ChangeNotifier {
                 sensorSerial: sensorSn,
                 form: qr.form,
                 bluetoothName: check.bluetoothAddr,
-                batteryMv: deviceStatus?.batteryMv,
+                batteryMv: check.batteryMv,
               );
               return BeforeActivateResult.proceed(wearId: _binding!.sensorId);
             } catch (e) {
@@ -1422,8 +1469,15 @@ class AppController extends ChangeNotifier {
           },
         );
       } catch (e) {
-        // Debug-only simulator fallback. Never activate a cloud sensor in
-        // release without a verified BLE bind.
+        // Never cloud-activate after a real BLE reject (low voltage / connect).
+        // Debug simulator fallback is only for non-BLE failures.
+        if (e is CgmSdkException &&
+            (e.code == CgmErrorCode.lowVoltage ||
+                e.code == CgmErrorCode.connectFailed ||
+                e.code == CgmErrorCode.deviceExpired ||
+                e.code == CgmErrorCode.deviceNotFound)) {
+          rethrow;
+        }
         if (!kDebugMode) rethrow;
         _binding = await api.activateDevice(
           deviceSerial: transmitterSn,
@@ -1448,6 +1502,7 @@ class AppController extends ChangeNotifier {
       await CgmSdk.unbind();
       wear = null;
       latest = null;
+      _clearHomeDisplayed();
       deviceStatus = null;
       activeSensor = null;
       activeDevice = null;
@@ -1470,6 +1525,7 @@ class AppController extends ChangeNotifier {
         DateTime.now().difference(lastLiveAt!) < const Duration(minutes: 10);
     if (!liveFresh) {
       latest = queried;
+      if (queried != null) _maybeUpdateHomeDisplay(queried);
     }
     // History screen reads the DB; Home must too or Live looks empty after restart.
     await hydrateRecentGlucoseFromServer();
@@ -1477,6 +1533,93 @@ class AppController extends ChangeNotifier {
     // Flush any pending offline samples to server once connectivity is present
     if (history.isNotEmpty) {
       unawaited(_upload(history));
+    }
+  }
+
+  /// Home reload: ask the sensor for an instant 0xD4 frame, then refresh UI.
+  bool refreshingLive = false;
+
+  /// Suppresses false "Sensor disconnected" toasts while reload reconnects.
+  bool _suppressDisconnectNotify = false;
+
+  Future<void> refreshLiveGlucose() async {
+    if (!sdkReady || refreshingLive) return;
+    refreshingLive = true;
+    _suppressDisconnectNotify = true;
+    notifyListeners();
+    _bumpTelemetry();
+    try {
+      if (wear == null && _binding == null) {
+        error = 'No sensor bound. Connect a device first.';
+        return;
+      }
+
+      GlucoseSample? pulled;
+      try {
+        pulled = await CgmSdk.fetchInstantReading();
+        debugPrint(
+          '[Home] instant sensor pull seq=${pulled?.seq} value=${pulled?.value}',
+        );
+      } catch (e) {
+        debugPrint('[Home] instant sensor pull failed: $e');
+      }
+
+      if (pulled?.value != null) {
+        final instant = pulled!;
+        latest = instant;
+        lastLiveAt = DateTime.now();
+        _maybeUpdateHomeDisplay(instant, force: true);
+        _appendHistory([instant]);
+        unawaited(_maybeLocalGlucoseAlert(instant));
+        unawaited(_upload([instant], fromLive: true));
+      }
+
+      if (connection == CgmConnectionState.connected) {
+        try {
+          final info = await CgmSdk.deviceInfo();
+          final prev = deviceStatus;
+          deviceStatus = DeviceStatus(
+            connected: true,
+            batteryMv: info.batteryMv,
+            temperature: prev?.temperature,
+            latestSeq: info.latestSeq,
+            measuring: info.measuring,
+            flashFull: prev?.flashFull ?? false,
+            warmupRemainingMin: prev?.warmupRemainingMin ?? 0,
+            remainingDays: prev?.remainingDays ?? 0,
+            abnormal: prev?.abnormal,
+          );
+        } catch (e) {
+          debugPrint('[Home] live reload deviceInfo: $e');
+        }
+      }
+
+      await refreshHistory();
+      if (pulled?.value == null) {
+        final sample = await CgmSdk.latest();
+        if (sample?.value != null) {
+          latest = sample;
+          lastLiveAt = DateTime.now();
+          _maybeUpdateHomeDisplay(sample!, force: true);
+        } else if (connection != CgmConnectionState.connected) {
+          error = 'Sensor is not connected. Keep the phone close and try again.';
+        } else {
+          error =
+              'Sensor did not return a reading yet. Keep the phone close and try again.';
+        }
+      }
+      _bumpTelemetry();
+    } catch (e) {
+      error = 'Could not refresh sensor reading.';
+      debugPrint('[Home] live reload failed: $e');
+    } finally {
+      refreshingLive = false;
+      // Keep suppress briefly so late connecting→connected transitions settle.
+      Future<void>.delayed(const Duration(seconds: 2), () {
+        _suppressDisconnectNotify = false;
+      });
+      notifyListeners();
+      _bumpTelemetry();
     }
   }
 
@@ -1488,7 +1631,8 @@ class AppController extends ChangeNotifier {
   DateTime? _lastUiNotifyAt;
   DateTime? _lastProgressNotifyAt;
   Timer? _uiNotifyTimer;
-  static const _uiNotifyMinInterval = Duration(milliseconds: 1500);
+  /// Keep Home/chart off the hot path — status spam was rebuilding every 1.5s.
+  static const _uiNotifyMinInterval = Duration(milliseconds: 3000);
   /// Short local window for live UI (~2GB RAM). Longer ranges use
   /// paginated `GET /api/Glucose/history`.
   static const _maxUiHistory = 180;
@@ -1651,42 +1795,50 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  void _setLatestIfNewer(GlucoseSample? sample, {bool fromLive = false}) {
-    if (sample == null || sample.value == null) return;
+  /// Updates [latest]; returns true only when the Home-displayed value changed.
+  bool _setLatestIfNewer(GlucoseSample? sample, {bool fromLive = false}) {
+    if (sample == null || sample.value == null) return false;
     if (fromLive) {
       // Excel pocket-fill also arrives on the glucose stream — do not treat as Live.
-      if (!_isFreshLiveSample(sample)) return;
+      if (!_isFreshLiveSample(sample)) return false;
       latest = sample;
       lastLiveAt = DateTime.now();
-      return;
+      // Home card only advances every 5 minutes (reload forces via force: true).
+      return _maybeUpdateHomeDisplay(sample);
     }
     final liveFresh = lastLiveAt != null &&
         DateTime.now().difference(lastLiveAt!) < _liveFreshWindow;
-    if (liveFresh) return;
+    if (liveFresh) return false;
     if (_isFreshLiveSample(sample)) {
       latest = sample;
-      return;
+      return _maybeUpdateHomeDisplay(sample);
     }
     final current = latest;
     if (current == null || current.value == null) {
       latest = sample;
-      return;
+      return _maybeUpdateHomeDisplay(sample);
     }
-    if (sample.wearId == current.wearId && sample.seq < current.seq) return;
+    if (sample.wearId == current.wearId && sample.seq < current.seq) {
+      return false;
+    }
     if (sample.seq > current.seq ||
         !sample.measuredAt.isBefore(current.measuredAt)) {
       latest = sample;
+      return _maybeUpdateHomeDisplay(sample);
     }
+    return false;
   }
 
   /// Device-region clock for Home "Last reading at".
   DateTime? get lastReadingDisplayAt {
-    final sample = latest;
+    final sample = homeDisplayedLatest;
     if (sample != null && _isFreshLiveSample(sample)) {
       // Prefer sensor UTC→local so it matches History / DB PakistanTime.
       return sample.measuredAt.toLocal();
     }
-    return sample?.measuredAt.toLocal() ?? lastLiveAt?.toLocal();
+    return sample?.measuredAt.toLocal() ??
+        _homeDisplayedAt?.toLocal() ??
+        lastLiveAt?.toLocal();
   }
 
   void _attachSdkStreams() {
@@ -1697,9 +1849,13 @@ class AppController extends ChangeNotifier {
       if (value == CgmConnectionState.connected) {
         unawaited(flushPendingUploads());
       }
+      // Only real link loss — ignore brief "connecting" flips from reload/reconnect.
+      final lostLink = value == CgmConnectionState.disconnected ||
+          value == CgmConnectionState.reconnecting;
       if (sensorAlerts &&
+          !_suppressDisconnectNotify &&
           previous == CgmConnectionState.connected &&
-          value != CgmConnectionState.connected) {
+          lostLink) {
         unawaited(
           NotificationService.instance.showLocalAlert(
             title: 'Sensor disconnected',
@@ -1736,14 +1892,16 @@ class AppController extends ChangeNotifier {
           if (samples.isEmpty) return;
           _appendHistory(samples);
           final newest = history.isEmpty ? null : history.last;
-          _setLatestIfNewer(newest, fromLive: false);
-          _notifyUiThrottled();
+          final shown = _setLatestIfNewer(newest, fromLive: false);
+          // Background hydrate — only rebuild UI when Home card actually changes.
+          if (shown) _notifyUiThrottled();
           await _upload(samples, fromLive: false);
         });
     _glucoseSub ??= CgmSdk.glucose.listen((sample) {
-      _setLatestIfNewer(sample, fromLive: true);
+      final shown = _setLatestIfNewer(sample, fromLive: true);
       _appendHistory([sample]);
-      _notifyUiThrottled();
+      // Collect every minute silently; Home card is 5‑min / reload gated.
+      if (shown) _notifyUiThrottled(force: true);
       unawaited(_maybeLocalGlucoseAlert(sample));
       // Live glucose samples arrive on this stream independently of the
       // historical/watch stream. Upload them immediately so a live reading
@@ -1754,42 +1912,73 @@ class AppController extends ChangeNotifier {
 
   Future<void> _maybeLocalGlucoseAlert(GlucoseSample sample) async {
     if (!criticalAlerts) return;
-    if (sample.value == null || sample.warmup || sample.abnormal) return;
-    final mgdl = sample.value! * 18.0182;
-    String? type;
-    String? title;
+    // Abnormal frames only — still alert during warmup so high/low show instantly.
+    if (sample.value == null || sample.abnormal) return;
+    final mgdl = displayMgDl(sample);
+    if (mgdl == null) return;
+
+    late final String type;
+    late final String title;
+    late final String severity;
+    late final Duration cooldown;
     if (mgdl <= urgentLowThreshold) {
       type = 'UrgentLow';
       title = 'Critical urgent low glucose';
+      severity = 'critical';
+      cooldown = const Duration(minutes: 3);
     } else if (mgdl >= urgentHighThreshold) {
       type = 'UrgentHigh';
       title = 'Critical urgent high glucose';
+      severity = 'critical';
+      cooldown = const Duration(minutes: 3);
+    } else if (mgdl < targetLow) {
+      type = 'LowGlucose';
+      title = 'Low glucose';
+      severity = 'warning';
+      cooldown = const Duration(minutes: 5);
+    } else if (mgdl > targetHigh) {
+      type = 'HighGlucose';
+      title = 'High glucose';
+      severity = 'warning';
+      cooldown = const Duration(minutes: 5);
     } else {
       return;
     }
+
     final now = DateTime.now();
     if (_lastLocalAlertType == type &&
         _lastLocalAlertAt != null &&
-        now.difference(_lastLocalAlertAt!) < const Duration(minutes: 10)) {
+        now.difference(_lastLocalAlertAt!) < cooldown) {
       return;
     }
     _lastLocalAlertType = type;
     _lastLocalAlertAt = now;
-    final body = '${mgdl.toStringAsFixed(0)} mg/dL is outside your urgent range.';
-    await NotificationService.instance.showLocalAlert(
-      title: title!,
-      body: body,
-      payload: 'glucose:$type',
+
+    final body =
+        '${mgdl.toStringAsFixed(0)} mg/dL is outside your target range.';
+    // Local heads-up first — do not wait for FCM / AlertQueue.
+    unawaited(
+      NotificationService.instance.showLocalAlert(
+        title: title,
+        body: body,
+        payload: 'glucose:$type',
+      ),
     );
+    debugPrint('[ALERT-LOCAL] $type mg=${mgdl.toStringAsFixed(0)} instant');
     _localGlucoseAlerts.insert(0, {
       'id': 'glucose:$type:${now.millisecondsSinceEpoch}',
       'title': title,
       'message': body,
-      'severity': 'critical',
+      'severity': severity,
       'timestamp': now.toIso8601String(),
       'isRead': false,
     });
-    alerts = [..._localGlucoseAlerts, ...alerts.where((item) => '${item['id'] ?? ''}'.startsWith('glucose:') == false)];
+    alerts = [
+      ..._localGlucoseAlerts,
+      ...alerts.where(
+        (item) => '${item['id'] ?? ''}'.startsWith('glucose:') == false,
+      ),
+    ];
     notifyListeners();
   }
 
@@ -2153,6 +2342,7 @@ class AppController extends ChangeNotifier {
   Future<void> _run(Future<void> Function() action) async {
     loading = true;
     error = null;
+    _bumpBusy();
     notifyListeners();
     try {
       await action();
@@ -2161,7 +2351,20 @@ class AppController extends ChangeNotifier {
       rethrow;
     } finally {
       loading = false;
+      _bumpBusy();
       notifyListeners();
+    }
+  }
+
+  /// Marks the app busy for UI overlay during local/screen fetches.
+  Future<T> withBusy<T>(Future<T> Function() action) async {
+    _busyDepth++;
+    _bumpBusy();
+    try {
+      return await action();
+    } finally {
+      _busyDepth = (_busyDepth - 1).clamp(0, 1 << 20);
+      _bumpBusy();
     }
   }
 
@@ -2170,6 +2373,7 @@ class AppController extends ChangeNotifier {
     _uiNotifyTimer?.cancel();
     sessionRevision.dispose();
     telemetryRevision.dispose();
+    busyRevision.dispose();
     _connectionSub?.cancel();
     _statusSub?.cancel();
     _watchSub?.cancel();

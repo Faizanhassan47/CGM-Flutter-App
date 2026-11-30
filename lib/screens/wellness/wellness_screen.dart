@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../../core/app_theme.dart';
 import '../../services/api_service.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/page_top_bar.dart';
 import '../../services/wellness_offline_store.dart';
 import 'reminder_settings_screen.dart';
@@ -189,8 +190,9 @@ class _WellnessScreenState extends State<WellnessScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading)
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) {
+      return const Scaffold(body: AppLoadingBody(message: 'Loading…'));
+    }
     if (error != null)
       return Scaffold(
         backgroundColor: AppColors.background,
@@ -239,6 +241,7 @@ class _WellnessScreenState extends State<WellnessScreen> {
               ),
             ),
             Expanded(child: RefreshIndicator(
+        color: AppColors.primary,
         onRefresh: _load,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(18, 8, 18, 28),
@@ -393,7 +396,7 @@ class _WellnessScreenState extends State<WellnessScreen> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(icon, color: title == 'Meals' ? coral : const Color(0xFF159BE8)),
+        Icon(icon, color: title == 'Meals' ? coral : AppColors.primary),
         const SizedBox(height: 8),
         Text(title, style: const TextStyle(color: ink, fontSize: 12)),
         Text(
@@ -410,7 +413,7 @@ class _WellnessScreenState extends State<WellnessScreen> {
           minHeight: 7,
           borderRadius: BorderRadius.circular(8),
           backgroundColor: Colors.white70,
-          color: title == 'Meals' ? coral : const Color(0xFF159BE8),
+          color: title == 'Meals' ? coral : AppColors.primary,
         ),
         const SizedBox(height: 7),
         Text(foot, style: const TextStyle(fontSize: 10, color: Colors.black54)),

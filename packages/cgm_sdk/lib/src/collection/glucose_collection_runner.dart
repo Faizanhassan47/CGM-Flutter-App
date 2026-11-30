@@ -1089,6 +1089,44 @@ class GlucoseCollectionRunner {
     _runningWearId = null;
   }
 
+  /// Actively pull the newest device frame (0xE3 → 0xD4) and run it through the
+  /// live pipeline. Returns true when a frame was ingested.
+  Future<bool> pullInstantReading() async {
+    final g = gate;
+    final live = _liveCollector;
+    if (g == null || live == null) {
+      DevLog.instance.add(
+        'ble',
+        'pullInstantReading skipped: device not linked / collector not running',
+      );
+      return false;
+    }
+    try {
+      final st = await g.readMeasureState();
+      final sn = st.latestSn;
+      if (sn <= 0) {
+        DevLog.instance.add(
+          'ble',
+          'pullInstantReading: no latest SN yet (measuring=${st.measuring})',
+        );
+        return false;
+      }
+      DevLog.instance.add(
+        'ble',
+        'pullInstantReading: request 0xD4 seq=$sn measuring=${st.measuring}',
+      );
+      final rec = await g.readSingle(sn);
+      if (rec == null) {
+        DevLog.instance.add('ble', 'pullInstantReading: 0xD4 returned null');
+        return false;
+      }
+      return live.ingestRecord(rec);
+    } catch (e) {
+      DevLog.instance.add('ble', 'pullInstantReading failed: $e');
+      return false;
+    }
+  }
+
   /// After the calibration is updated, all blood glucose that has been dropped into the database during this wearing period will be recalculated and written back based on the current parameters.（SDK facade setAlgoParams use）。
   /// Collection is not running and returns 0，The caller changes the ”pending recalculation” breakpoint and recalculates it when starting the collection.。
   Future<int> recomputeCurrentWear() async {

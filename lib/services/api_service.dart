@@ -25,6 +25,17 @@ class ApiException implements Exception {
         lower.contains('starting');
   }
 
+  /// Nest Throttler `RATE_LIMITED` (429).
+  bool get isRateLimited {
+    if (_queueCode == 'RATE_LIMITED') return true;
+    if (statusCode != 429) return false;
+    final lower = message.toLowerCase();
+    return lower.contains('too many') || lower.contains('rate');
+  }
+
+  /// Transient server pressure — safe to auto-retry with backoff.
+  bool get isRetryablePressure => isQueueBusy || isRateLimited;
+
   /// Nest ApiQueue `QUEUE_TIMEOUT` (408) — lane HTTP timeout elapsed.
   bool get isQueueTimeout =>
       _queueCode == 'QUEUE_TIMEOUT' || statusCode == 408;
@@ -171,12 +182,13 @@ class ApiService {
     try {
       return _handle(response);
     } on ApiException catch (e) {
-      // Retry QUEUE_BUSY using server-suggested backoff (multi-lane ApiQueue).
+      // Retry QUEUE_BUSY / RATE_LIMITED using server-suggested backoff.
       const maxQueueAttempts = 3;
-      if (e.isQueueBusy && queueAttempt < maxQueueAttempts) {
+      if (e.isRetryablePressure && queueAttempt < maxQueueAttempts) {
         final waitMs = e.retryAfterMs ?? (400 * queueAttempt);
         debugPrint(
-          '[API] QUEUE_BUSY on $path lane=${e.queueLane ?? '?'} '
+          '[API] ${e.isRateLimited ? 'RATE_LIMITED' : 'QUEUE_BUSY'} on $path '
+          'lane=${e.queueLane ?? '?'} '
           '(attempt $queueAttempt/$maxQueueAttempts) — retry in ${waitMs}ms',
         );
         await Future<void>.delayed(Duration(milliseconds: waitMs));
@@ -202,7 +214,8 @@ class ApiService {
         headers: const {'Content-Type': 'application/json'},
         body: jsonEncode(body),
       );
-      if (response.statusCode != 503 || attempt == maxAttempts) {
+      if ((response.statusCode != 503 && response.statusCode != 429) ||
+          attempt == maxAttempts) {
         return _handle(response);
       }
       final decoded = _decode(response);
@@ -213,7 +226,7 @@ class ApiService {
       );
       final waitMs = err.retryAfterMs ?? (700 * attempt);
       debugPrint(
-        '[API] 503 on $path lane=${err.queueLane ?? '?'} '
+        '[API] ${response.statusCode} on $path lane=${err.queueLane ?? '?'} '
         '(attempt $attempt/$maxAttempts) — retry in ${waitMs}ms',
       );
       await Future<void>.delayed(Duration(milliseconds: waitMs));

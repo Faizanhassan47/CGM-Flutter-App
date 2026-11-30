@@ -461,27 +461,6 @@ class ProfileScreen extends StatelessWidget {
     }
     final wearRatio = (dayPassed / 14).clamp(0.0, 1.0);
 
-    final batteryMv =
-        controller.deviceStatus?.batteryMv ??
-        (controller.activeDevice?['batteryVoltageMv'] != null
-            ? int.tryParse(
-                controller.activeDevice!['batteryVoltageMv'].toString(),
-              )
-            : 3000);
-    final batteryPct = controller.activeDevice?['batteryPercentage'] != null
-        ? (controller.activeDevice!['batteryPercentage'] as num).toInt()
-        : (batteryMv != null
-              ? (((batteryMv - 2600) / (3000 - 2600)) * 100)
-                    .clamp(0, 100)
-                    .round()
-              : 95);
-    final batteryDisplay = batteryMv != null
-        ? '$batteryMv mV ($batteryPct%)'
-        : '$batteryPct%';
-    final batteryRatio = (batteryPct / 100.0).clamp(0.0, 1.0);
-    final tempVal = controller.deviceStatus?.temperature ?? 32.5;
-    final tempDisplay = '${tempVal.toStringAsFixed(1)}°C (Normal)';
-
     return Container(
       padding: AppInsets.all18,
       decoration: BoxDecoration(
@@ -548,32 +527,6 @@ class ProfileScreen extends StatelessWidget {
             children: [
               Expanded(
                 child: _buildTelemetryCell(
-                  icon: Icons.battery_charging_full_rounded,
-                  iconColor: AppPalette.hexFF10B981,
-                  label: 'Battery Voltage',
-                  value: batteryDisplay,
-                  hasProgressBar: true,
-                  progressRatio: batteryRatio,
-                  progressColor: AppPalette.hexFF10B981,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: _buildTelemetryCell(
-                  icon: Icons.thermostat_rounded,
-                  iconColor: AppPalette.hexFFF97316,
-                  label: 'Probe Temp',
-                  value: tempDisplay,
-                  caption: 'Skin Surface Norm',
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: _buildTelemetryCell(
                   icon: Icons.access_time_filled_rounded,
                   iconColor: AppTheme.primaryPurple,
                   label: 'Sensor Wear',
@@ -600,7 +553,7 @@ class ProfileScreen extends StatelessWidget {
           const Divider(color: AppPalette.hexFFF2EEF8),
           const SizedBox(height: 8),
           Text(
-            'Model:  $deviceModel   •   Firmware: $firmware   •   SN: $serialNumber',
+            'Model:  Circle $deviceModel   •   Firmware: $firmware   •   SN: $serialNumber',
             textAlign: TextAlign.center,
             style: const TextStyle(
               fontSize: 11,

@@ -454,6 +454,37 @@ class CgmSdk {
     return rows.isEmpty ? null : rows.first;
   }
 
+  /// Ask the linked transmitter for its newest stored frame (0xE3 + 0xD4),
+  /// run the algorithm, and return the resulting sample. Returns null if the
+  /// device is offline or has no measurement yet.
+  static Future<GlucoseSample?> fetchInstantReading() async {
+    final c = _core();
+    if (await c.wearRepo.currentWearSnapshot() == null) {
+      throw CgmSdkException(CgmErrorCode.notBound);
+    }
+    c.checkAdapterOn();
+    return c.exclusive(() async {
+      c.log('fetchInstantReading start');
+      // Already linked → pull only. Avoid connectNow() flipping state to
+      // "connecting" (that falsely fires the host disconnect notification).
+      if (!c.runner.isDeviceLinked) {
+        c.log('fetchInstantReading: not linked, connecting…');
+        await c.connectNow();
+      }
+      final ok = await c.runner.pullInstantReading();
+      if (!ok) {
+        c.log('fetchInstantReading: no frame from device');
+        return null;
+      }
+      final rows = await c.querySamples(limit: 1, newestFirst: true);
+      final sample = rows.isEmpty ? null : rows.first;
+      c.log(
+        'fetchInstantReading done seq=${sample?.seq} value=${sample?.value}',
+      );
+      return sample;
+    });
+  }
+
   /// Subscribe to add new blood sugar: push a batch first when subscribing [from] If there are existing ones after that, they will be pushed once for each new batch.。
   static Stream<List<GlucoseSample>> watch({DateTime? from}) {
     final c = _core();

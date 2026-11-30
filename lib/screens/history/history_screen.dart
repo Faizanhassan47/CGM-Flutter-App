@@ -8,6 +8,7 @@ import 'package:intl/intl.dart';
 import '../../core/app_theme.dart';
 import '../../core/ui_perf.dart';
 import '../../state/app_controller.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/page_top_bar.dart';
 
 class HistoryScreen extends StatefulWidget {
@@ -380,14 +381,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
               const SizedBox(height: 18),
               if (_loading)
                 const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 28),
-                  child: Center(
-                    child: SizedBox(
-                      width: 28,
-                      height: 28,
-                      child: CircularProgressIndicator(strokeWidth: 2.5),
-                    ),
-                  ),
+                  padding: EdgeInsets.symmetric(vertical: 36),
+                  child: AppLoadingMark(compact: true, message: 'Loading…'),
                 )
               else ...[
                 if (_loadError != null)
@@ -426,7 +421,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
                           ? const SizedBox(
                               width: 18,
                               height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppColors.primary,
+                              ),
                             )
                           : const Text('Load more readings'),
                     ),

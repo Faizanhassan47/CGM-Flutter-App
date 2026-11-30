@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/app_theme.dart';
 import '../../core/device_time.dart';
 import '../../services/api_service.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/page_top_bar.dart';
 
 class WellnessHistoryScreen extends StatefulWidget {
@@ -93,8 +94,9 @@ class _WellnessHistoryScreenState extends State<WellnessHistoryScreen>
               ],
             ),
             Expanded(child: loading
-          ? const Center(child: CircularProgressIndicator())
+          ? const AppLoadingBody(message: 'Loading…')
           : RefreshIndicator(
+              color: AppColors.primary,
               onRefresh: _load,
               child: TabBarView(
                 controller: tabs,

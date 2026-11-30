@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../core/app_theme.dart';
 import '../../services/api_service.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/page_top_bar.dart';
 import '../../services/notification_service.dart';
 
@@ -153,8 +154,8 @@ class _WaterRemindersScreenState extends State<WaterRemindersScreen> {
   @override
   Widget build(BuildContext context) {
     if (loading) {
-      const spinner = Center(child: CircularProgressIndicator());
-      return widget.embedded ? spinner : const Scaffold(body: spinner);
+      const body = AppLoadingBody(message: 'Loading…');
+      return widget.embedded ? body : const Scaffold(body: body);
     }
     final interval =
         int.tryParse('${settings['waterIntervalMinutes'] ?? 120}') ?? 120;

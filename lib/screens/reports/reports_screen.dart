@@ -10,6 +10,7 @@ import '../../core/device_time.dart';
 import '../../core/ui_perf.dart';
 import '../../services/report_pdf_service.dart';
 import '../../state/app_controller.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/page_top_bar.dart';
 
 class ReportsScreen extends StatefulWidget {
@@ -762,16 +763,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
               if (_loading && m == null)
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 48),
-                  child: Center(
-                    child: SizedBox(
-                      width: 28,
-                      height: 28,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2.5,
-                        color: AppColors.primary,
-                      ),
-                    ),
-                  ),
+                  child: AppLoadingMark(compact: true, message: 'Loading…'),
                 )
               else if (m != null) ...[
                 if (_loading)

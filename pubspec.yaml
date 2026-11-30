@@ -36,6 +36,7 @@ dependencies:
   flutter_timezone: ^5.0.1
   image_picker: ^1.2.4
   image_cropper: ^13.0.0
+  lottie: ^3.8.2
 
 dependency_overrides:
   image: 4.12.0
@@ -61,6 +62,7 @@ flutter:
   assets:
     - .env
     - assets/images/
+    - assets/lottie/
   fonts:
     - family: Manrope
       fonts:

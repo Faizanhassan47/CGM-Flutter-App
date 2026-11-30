@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../services/api_service.dart';
 import '../../core/app_theme.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/page_top_bar.dart';
 import '../../services/notification_service.dart';
 
@@ -153,10 +154,11 @@ class _MealRemindersScreenState extends State<MealRemindersScreen> {
   @override
   Widget build(BuildContext context) {
     if (loading) {
-      const spinner = Center(child: CircularProgressIndicator());
-      return widget.embedded ? spinner : const Scaffold(body: spinner);
+      const body = AppLoadingBody(message: 'Loading…');
+      return widget.embedded ? body : const Scaffold(body: body);
     }
     final content = RefreshIndicator(
+        color: AppColors.primary,
         onRefresh: _load,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),

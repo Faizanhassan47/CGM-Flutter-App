@@ -70,6 +70,31 @@ class LiveGlucoseCollector {
     await _runDrain();
   }
 
+  /// Host "reload" path: feed a record already fetched via 0xD4 into the same
+  /// pipeline used for live 0xB0 frames, then drain so glucose events fire.
+  Future<bool> ingestRecord(GlucoseRecord rec) async {
+    try {
+      DevLog.instance.add(
+        'ble',
+        '0xD4 instant ingest seq=${rec.recordSeq} current=${rec.rawCurrent}nA '
+        'temperature=${rec.temperature}℃ Voltage=${rec.voltage}V',
+      );
+      onFrame?.call(
+        DateTime.fromMillisecondsSinceEpoch(
+          rec.timestampSec * 1000,
+          isUtc: true,
+        ).toLocal(),
+        rec.recordSeq,
+      );
+      await pipeline.ingestFrame(BleFrameCodec.encode([rec]), wearId: wearId);
+      await _runDrain();
+      return true;
+    } catch (e) {
+      DevLog.instance.add('ble', '0xD4 instant ingest failed: $e');
+      return false;
+    }
+  }
+
   /// Parse a frame and drop the original framebuffer; bad frame/Failed to drop the library and return false。
   ///
   /// The dropout does not wait until the last round of calculation is completed: the dropout is in milliseconds, and it may take tens of seconds to complete the calculation (cold start replay, backfill drain All are there

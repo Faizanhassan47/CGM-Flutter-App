@@ -135,7 +135,6 @@ class LinkedDeviceScreen extends StatelessWidget {
 
               const SizedBox(height: 48),
               PillButton(
-                variant: PillButtonVariant.cyan,
                 text: 'Pair another sensor',
                 onPressed: () {
                   openDeviceSetup(context, controller);

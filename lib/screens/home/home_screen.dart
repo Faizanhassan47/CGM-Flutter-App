@@ -10,6 +10,7 @@ import '../../core/app_theme.dart';
 import '../../core/ui_perf.dart';
 import '../../state/app_controller.dart';
 import '../../widgets/app_animations.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/page_top_bar.dart';
 import '../onboarding/device_setup_screen.dart';
 import '../wellness/daily_activities_screen.dart';
@@ -47,10 +48,10 @@ class HomeScreen extends StatelessWidget {
         builder: (context, _, __) {
           final isConnected =
               controller.connection == CgmConnectionState.connected;
-          final heating = controller.isSensorWarming;
-          final warmupEnd = controller.sensorWarmupEndAt;
-          // Prefer live BLE, else last Home buffer row (includes server hydrate).
-          GlucoseSample? sample = controller.latest;
+          // final heating = controller.isSensorWarming;
+          // final warmupEnd = controller.sensorWarmupEndAt;
+          // Home live card: 5‑min cadence (or reload). Falls back to history.
+          GlucoseSample? sample = controller.homeDisplayedLatest;
           if (sample?.value == null) {
             for (var i = controller.history.length - 1; i >= 0; i--) {
               if (controller.history[i].value != null) {
@@ -71,41 +72,45 @@ class HomeScreen extends StatelessWidget {
           final highT = controller.targetHigh;
           final isUrgentLow = mg != null && mg < 55;
           final inTarget = mg != null && mg >= lowT && mg <= highT;
-          // Show last DB/BLE reading even while reconnecting or warming up.
-          final showReading = mg != null;
+          // Live reading only while BLE is connected — never show cached as live.
+          final showReading = isConnected && mg != null;
 
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _graceBanner(),
-              if (heating && warmupEnd != null) ...[
-                _WarmupCountdown(
-                  endAt: warmupEnd,
-                  onFinished: () => unawaited(controller.checkWarmupFinished()),
-                ),
-                const SizedBox(height: 14),
-              ],
+              // 2-hour warmup countdown hidden for now (new-device connect timer).
+              // if (heating && warmupEnd != null) ...[
+              //   _WarmupCountdown(
+              //     endAt: warmupEnd,
+              //     onFinished: () => unawaited(controller.checkWarmupFinished()),
+              //   ),
+              //   const SizedBox(height: 14),
+              // ],
               _readingCard(
                 context,
                 mg: showReading ? mg : null,
                 isConnected: isConnected,
                 inTarget: inTarget,
                 isUrgentLow: isUrgentLow,
-                isHigh: mg != null && mg > highT,
-                scannedAt: controller.lastReadingDisplayAt ??
-                    sample?.measuredAt.toLocal(),
+                isHigh: showReading && mg > highT,
+                scannedAt: showReading
+                    ? (controller.lastReadingDisplayAt ??
+                        sample?.measuredAt.toLocal())
+                    : null,
               ),
               const SizedBox(height: 14),
               _todayChart(
                 context,
                 lowT,
                 highT,
-                isConnected || showReading,
+                isConnected,
                 isMmol,
-                warming: heating && !showReading,
+                // warming: heating && !showReading,
+                warming: false,
               ),
               const SizedBox(height: 14),
-              _statGrid(isConnected || showReading, lowT, highT),
+              _statGrid(isConnected, lowT, highT),
             ],
           );
         },
@@ -137,9 +142,10 @@ class HomeScreen extends StatelessWidget {
         child: RefreshIndicator(
           color: AppTheme.primaryPurple,
           onRefresh: () async {
-            await controller.refreshHistory();
-            await controller.hydrateRecentGlucoseFromServer();
-            await controller.loadReports();
+            await controller.withBusy(() async {
+              await controller.refreshLiveGlucose();
+              await controller.loadReports();
+            });
           },
           child: ListView(
             cacheExtent: UiPerf.listCacheExtent(context),
@@ -297,7 +303,7 @@ class HomeScreen extends StatelessWidget {
     required bool isHigh,
     required DateTime? scannedAt,
   }) {
-    GlucoseSample? lastSample = controller.latest;
+    GlucoseSample? lastSample = controller.homeDisplayedLatest;
     if (lastSample?.value == null) {
       for (var i = controller.history.length - 1; i >= 0; i--) {
         if (controller.history[i].value != null) {
@@ -306,22 +312,23 @@ class HomeScreen extends StatelessWidget {
         }
       }
     }
-    final warming = controller.isSensorWarming;
-    final warmupEnd = controller.sensorWarmupEndAt;
-    final warmupLeft = (warming && warmupEnd != null)
-        ? warmupEnd.difference(DateTime.now()).inMinutes.clamp(1, 999)
-        : 0;
-    final warmupLabel = () {
-      if (!warming) return '';
-      final h = warmupLeft ~/ 60;
-      final m = warmupLeft % 60;
-      if (h > 0) return 'Device is warming up · ${h}h ${m}m left';
-      return 'Device is warming up · $warmupLeft min left';
-    }();
+    // 2-hour warmup timer UI commented out on Home.
+    // final warming = controller.isSensorWarming;
+    // final warmupEnd = controller.sensorWarmupEndAt;
+    // final warmupLeft = (warming && warmupEnd != null)
+    //     ? warmupEnd.difference(DateTime.now()).inMinutes.clamp(1, 999)
+    //     : 0;
+    // final warmupLabel = () {
+    //   if (!warming) return '';
+    //   final h = warmupLeft ~/ 60;
+    //   final m = warmupLeft % 60;
+    //   if (h > 0) return 'Device is warming up · ${h}h ${m}m left';
+    //   return 'Device is warming up · $warmupLeft min left';
+    // }();
     final label = !isConnected
         ? 'No sensor'
-        : warming
-        ? 'Device is warming up'
+        // : warming
+        // ? 'Device is warming up'
         : mg == null
         ? 'Waiting'
         : isUrgentLow
@@ -331,22 +338,55 @@ class HomeScreen extends StatelessWidget {
         : inTarget
         ? 'In range'
         : 'Below range';
-    final chipColor = warming
-        ? AppColors.primary
-        : isUrgentLow || isHigh || (mg != null && !inTarget)
+    final chipColor =
+        // warming
+        // ? AppColors.primary
+        // :
+        isUrgentLow || isHigh || (mg != null && !inTarget)
         ? AppColors.danger
         : AppColors.success;
+    final refreshing = controller.refreshingLive;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          warming ? 'Sensor warmup' : 'Your glucose',
-          style: const TextStyle(
-            fontSize: 28,
-            fontWeight: FontWeight.w800,
-            color: AppColors.textPrimary,
-            letterSpacing: -0.4,
-          ),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                // warming ? 'Sensor warmup' :
+                'Your glucose',
+                style: TextStyle(
+                  fontSize: 28,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.textPrimary,
+                  letterSpacing: -0.4,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Refresh sensor reading',
+              onPressed: refreshing
+                  ? null
+                  : () => unawaited(controller.refreshLiveGlucose()),
+              icon: refreshing
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: AppColors.primary,
+                      ),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 22),
+              color: AppColors.primary,
+              style: IconButton.styleFrom(
+                backgroundColor: AppColors.primarySoft,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 4),
         GestureDetector(
@@ -358,12 +398,13 @@ class HomeScreen extends StatelessWidget {
                 )
               : null,
           child: Text(
-            !isConnected && !warming
+            !isConnected
+                // && !warming
                 ? (lastSample == null
                       ? 'Device is not connected'
                       : 'Device is not connected · last reading ${DateFormat.jm().format(lastSample.measuredAt)}')
-                : warming
-                ? warmupLabel
+                // : warming
+                // ? warmupLabel
                 : scannedAt == null
                 ? 'No reading yet'
                 : 'Last reading at ${DateFormat.jm().format(scannedAt.toLocal())}',
@@ -371,10 +412,11 @@ class HomeScreen extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 13,
-              color: !isConnected && !warming
+              color: !isConnected
+                  // && !warming
                   ? AppColors.danger
-                  : warming
-                  ? AppColors.primary
+                  // : warming
+                  // ? AppColors.primary
                   : AppColors.textSecondary,
               fontWeight: FontWeight.w700,
             ),
@@ -424,12 +466,13 @@ class HomeScreen extends StatelessWidget {
     return RepaintBoundary(
       child: _HomeChart(
         samples: controller.history,
-        latest: controller.latest,
+        latest: controller.homeDisplayedLatest,
         low: lowT,
         high: highT,
         mmol: mmol,
         connected: isConnected,
         warming: warming,
+        sensorActiveSince: controller.wear?.activatedAt,
         api: controller.api,
         onConnect: () => Navigator.of(context).push(
           MaterialPageRoute(
@@ -461,27 +504,30 @@ class HomeScreen extends StatelessWidget {
                   values.length *
                   100)
               .round();
-    final mv = controller.deviceStatus?.batteryMv;
-    final battery = mv == null
-        ? null
-        : (((mv - 2600) / 400) * 100).clamp(0, 100).round();
+    // Battery % hidden on Home.
+    // final mv = controller.deviceStatus?.batteryMv;
+    // final battery = mv == null
+    //     ? null
+    //     : (((mv - 2600) / 400) * 100).clamp(0, 100).round();
     final wear = controller.wear;
     String life = '--';
     String lifeNote = '';
     var status = isConnected ? 'Ready' : 'Offline';
-    var statusNote = battery == null ? '' : 'Battery $battery%';
+    // var statusNote = battery == null ? '' : 'Battery $battery%';
+    var statusNote = '';
     if (wear != null) {
       final days = wear.expiresAt.difference(DateTime.now()).inDays;
       life = days > 0 ? '${days}d' : '0d';
       lifeNote = 'until expiry';
-      if (isConnected && controller.isSensorWarming) {
-        final end = controller.sensorWarmupEndAt ?? DateTime.now();
-        final mins = end.difference(DateTime.now()).inMinutes.clamp(1, 999);
-        final h = mins ~/ 60;
-        final m = mins % 60;
-        status = 'Heating up';
-        statusNote = h > 0 ? '${h}h ${m}m left' : '$mins min left';
-      }
+      // 2-hour warmup timer status commented out.
+      // if (isConnected && controller.isSensorWarming) {
+      //   final end = controller.sensorWarmupEndAt ?? DateTime.now();
+      //   final mins = end.difference(DateTime.now()).inMinutes.clamp(1, 999);
+      //   final h = mins ~/ 60;
+      //   final m = mins % 60;
+      //   status = 'Heating up';
+      //   statusNote = h > 0 ? '${h}h ${m}m left' : '$mins min left';
+      // }
     }
     return GridView.count(
       crossAxisCount: 2,
@@ -1192,18 +1238,19 @@ class HomeScreen extends StatelessWidget {
             String lifeText = '14 days left';
             if (wear != null) {
               final now = DateTime.now();
-              if (controller.isSensorWarming) {
-                final end = controller.sensorWarmupEndAt ?? now;
-                final mins = end.difference(now).inMinutes.clamp(0, 999);
-                final h = mins ~/ 60;
-                final m = mins % 60;
-                lifeText = h > 0 ? 'Heating: ${h}h ${m}m' : 'Heating: ${mins}m';
-              } else {
-                final daysLeft = wear.expiresAt.difference(now).inDays;
-                lifeText = daysLeft > 0
-                    ? '$daysLeft days left'
-                    : 'Expires today';
-              }
+              // 2-hour warmup heating text commented out.
+              // if (controller.isSensorWarming) {
+              //   final end = controller.sensorWarmupEndAt ?? now;
+              //   final mins = end.difference(now).inMinutes.clamp(0, 999);
+              //   final h = mins ~/ 60;
+              //   final m = mins % 60;
+              //   lifeText = h > 0 ? 'Heating: ${h}h ${m}m' : 'Heating: ${mins}m';
+              // } else {
+              final daysLeft = wear.expiresAt.difference(now).inDays;
+              lifeText = daysLeft > 0
+                  ? '$daysLeft days left'
+                  : 'Expires today';
+              // }
             }
             return Row(
               children: [
@@ -2327,6 +2374,20 @@ class _WellnessHomeCardState extends State<_WellnessHomeCard> {
   }
 }
 
+class _ChartTab {
+  const _ChartTab({
+    required this.id,
+    required this.label,
+    required this.span,
+    required this.fetchHours,
+  });
+  final int id;
+  final String label;
+  final Duration span;
+  /// Hours sent to history API (0 = live / local only).
+  final int fetchHours;
+}
+
 class _HomeChart extends StatefulWidget {
   const _HomeChart({
     required this.samples,
@@ -2338,6 +2399,7 @@ class _HomeChart extends StatefulWidget {
     required this.onConnect,
     required this.api,
     this.warming = false,
+    this.sensorActiveSince,
   });
   final List<GlucoseSample> samples;
   final GlucoseSample? latest;
@@ -2346,6 +2408,8 @@ class _HomeChart extends StatefulWidget {
   final bool mmol;
   final bool connected;
   final bool warming;
+  /// Sensor session start — used to unlock 10m / 30m / 1h / 6h tabs over time.
+  final DateTime? sensorActiveSince;
   final VoidCallback onConnect;
   final dynamic api;
 
@@ -2357,29 +2421,152 @@ class _HomeChartState extends State<_HomeChart>
     with SingleTickerProviderStateMixin {
   int range = 0;
   int? picked;
+  /// false = gauge (Live) / line spark; true = bar chart of readings.
+  bool _barMode = false;
   List<DateTime> marks = [];
-  static const _labels = ['Live', '1h', '6h', '12h', '24h'];
   String? _pointsCacheKey;
   List<GlucoseSample> _cachedPoints = const [];
   List<GlucoseSample> _serverSamples = const [];
   String? _serverKey;
   bool _loadingServer = false;
+  Timer? _unlockTimer;
+  int _lastSeenGraphTabCount = 0;
 
-  Duration get _span => switch (range) {
-    1 => const Duration(hours: 1),
-    2 => const Duration(hours: 6),
-    3 => const Duration(hours: 12),
-    4 => const Duration(hours: 24),
-    _ => const Duration(minutes: 15),
-  };
+  Duration get _sensorAge {
+    final since = widget.sensorActiveSince;
+    if (since == null) return Duration.zero;
+    final age = DateTime.now().difference(since);
+    return age.isNegative ? Duration.zero : age;
+  }
 
-  int get _hours => switch (range) {
-    1 => 1,
-    2 => 6,
-    3 => 12,
-    4 => 24,
-    _ => 0,
-  };
+  /// Tabs unlock only after the sensor has been active that long.
+  List<_ChartTab> get _availableTabs {
+    if (!widget.connected || widget.sensorActiveSince == null) {
+      return const [];
+    }
+    final age = _sensorAge;
+    final tabs = <_ChartTab>[
+      const _ChartTab(
+        id: 0,
+        label: 'Live',
+        span: Duration.zero,
+        fetchHours: 0,
+      ),
+    ];
+    if (age >= const Duration(minutes: 10)) {
+      tabs.add(
+        const _ChartTab(
+          id: 1,
+          label: '10m',
+          span: Duration(minutes: 10),
+          fetchHours: 1,
+        ),
+      );
+    }
+    if (age >= const Duration(minutes: 30)) {
+      tabs.add(
+        const _ChartTab(
+          id: 2,
+          label: '30m',
+          span: Duration(minutes: 30),
+          fetchHours: 1,
+        ),
+      );
+    }
+    if (age >= const Duration(hours: 1)) {
+      tabs.add(
+        const _ChartTab(
+          id: 3,
+          label: '1h',
+          span: Duration(hours: 1),
+          fetchHours: 1,
+        ),
+      );
+    }
+    if (age >= const Duration(hours: 6)) {
+      tabs.add(
+        const _ChartTab(
+          id: 4,
+          label: '6h',
+          span: Duration(hours: 6),
+          fetchHours: 6,
+        ),
+      );
+    }
+    return tabs;
+  }
+
+  static const _allGraphTabs = <_ChartTab>[
+    _ChartTab(
+      id: 1,
+      label: '10m',
+      span: Duration(minutes: 10),
+      fetchHours: 1,
+    ),
+    _ChartTab(
+      id: 2,
+      label: '30m',
+      span: Duration(minutes: 30),
+      fetchHours: 1,
+    ),
+    _ChartTab(
+      id: 3,
+      label: '1h',
+      span: Duration(hours: 1),
+      fetchHours: 1,
+    ),
+    _ChartTab(
+      id: 4,
+      label: '6h',
+      span: Duration(hours: 6),
+      fetchHours: 6,
+    ),
+  ];
+
+  /// Graph tabs always list 10m / 30m / 1h / 6h; longer ranges unlock with sensor age.
+  List<_ChartTab> get _graphTabs =>
+      widget.connected ? _allGraphTabs : const [];
+
+  bool _graphTabUnlocked(_ChartTab tab) {
+    if (tab.id == 1) return true; // 10m always available in graph mode
+    final age = _sensorAge;
+    if (tab.id == 2) return age >= const Duration(minutes: 30);
+    if (tab.id == 3) return age >= const Duration(hours: 1);
+    if (tab.id == 4) return age >= const Duration(hours: 6);
+    return false;
+  }
+
+  /// Unlocked graph ranges only (for selection fallbacks).
+  List<_ChartTab> get _unlockedGraphTabs =>
+      _graphTabs.where(_graphTabUnlocked).toList(growable: false);
+
+  _ChartTab get _currentTab {
+    if (_barMode) {
+      final unlocked = _unlockedGraphTabs;
+      for (final t in unlocked) {
+        if (t.id == range) return t;
+      }
+      // Default graph window is always 10m.
+      return unlocked.isNotEmpty
+          ? unlocked.first
+          : _allGraphTabs.first;
+    }
+    final tabs = _availableTabs;
+    for (final t in tabs) {
+      if (t.id == range) return t;
+    }
+    return tabs.isEmpty
+        ? const _ChartTab(
+            id: 0,
+            label: 'Live',
+            span: Duration.zero,
+            fetchHours: 0,
+          )
+        : tabs.first;
+  }
+
+  Duration get _span => _currentTab.span;
+  int get _hours => _currentTab.fetchHours;
 
   late final AnimationController _draw;
 
@@ -2401,6 +2588,24 @@ class _HomeChartState extends State<_HomeChart>
       _draw.forward();
     }
     _loadMarks();
+    _lastSeenGraphTabCount = _unlockedGraphTabs.length;
+    // Re-evaluate unlocked tabs as sensor age crosses 10m / 1h / 6h.
+    _unlockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!mounted) return;
+      final tabs = _barMode ? _unlockedGraphTabs : _availableTabs;
+      // Only rebuild when the selected range is invalid or a new tab unlocks.
+      if (tabs.every((t) => t.id != range)) {
+        setState(() {
+          range = tabs.isEmpty ? (_barMode ? 1 : 0) : tabs.first.id;
+          picked = null;
+        });
+        return;
+      }
+      if (_barMode && tabs.length != _lastSeenGraphTabCount) {
+        _lastSeenGraphTabCount = tabs.length;
+        setState(() {});
+      }
+    });
     // Never fetch from build() — that caused wrong-build-scope crashes.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _ensureLiveServerFallback();
@@ -2421,17 +2626,24 @@ class _HomeChartState extends State<_HomeChart>
 
   void _ensureLiveServerFallback() {
     if (range != 0) return;
+    if (_loadingServer || _serverKey == 'live6h') return;
+    // Bar mode always prefers a 6h hydrate so "all readings" is complete.
+    if (_barMode) {
+      unawaited(_loadServerRange(forLive: true));
+      return;
+    }
     final hasLocal = widget.samples.any((s) => s.value != null);
-    if (hasLocal || _loadingServer || _serverKey == 'live6h') return;
+    if (hasLocal) return;
     unawaited(_loadServerRange(forLive: true));
   }
 
   Future<void> _loadServerRange({bool forLive = false}) async {
     final hours = forLive ? 6 : _hours;
     if (!forLive && hours <= 0) return;
-    final key = forLive ? 'live6h' : 'h$hours';
+    final key = forLive ? 'live6h' : 'r$range-h$hours';
     if (_serverKey == key || _loadingServer) return;
     _loadingServer = true;
+    if (mounted) setState(() {});
     try {
       final page = await widget.api.getGlucoseHistory(
         hours: hours <= 0 ? 6 : hours,
@@ -2466,27 +2678,34 @@ class _HomeChartState extends State<_HomeChart>
       });
     } finally {
       _loadingServer = false;
+      if (mounted) setState(() {});
     }
   }
 
   List<GlucoseSample> _pointsForRange(BuildContext context) {
-    // Live tab: local BLE buffer first; fall back to already-fetched server rows.
+    // Live / short windows: prefer local BLE buffer; longer ranges use server.
+    // Live bar chart prefers the 6h server hydrate when available.
     final List<GlucoseSample> source;
-    if (range == 0) {
+    if (range == 0 && _barMode && _serverSamples.isNotEmpty) {
+      source = _serverSamples;
+    } else if (range == 0 || range == 1) {
       final hasLocal = widget.samples.any((s) => s.value != null);
       source = (!hasLocal && _serverSamples.isNotEmpty)
           ? _serverSamples
           : widget.samples;
     } else {
-      source = _serverSamples;
+      source = _serverSamples.isNotEmpty ? _serverSamples : widget.samples;
     }
     final last = source.isEmpty ? null : source.last;
     final live = widget.latest;
     final key =
-        '$range|${source.length}|${last?.seq}|${last?.wearId}|${live?.seq}|${live?.value}|${widget.connected}|$_serverKey';
+        '$range|$_barMode|${source.length}|${last?.seq}|${last?.wearId}|${live?.seq}|${live?.value}|${widget.connected}|$_serverKey|${widget.sensorActiveSince}';
     if (_pointsCacheKey == key) return _cachedPoints;
+    // Live gauge uses a short window; Live bar chart shows up to 6h of readings.
     final cutoff = range == 0
-        ? DateTime.now().subtract(const Duration(hours: 6))
+        ? DateTime.now().subtract(
+            _barMode ? const Duration(hours: 6) : const Duration(minutes: 15),
+          )
         : DateTime.now().subtract(_span);
     final raw = <GlucoseSample>[];
     for (var i = source.length - 1; i >= 0; i--) {
@@ -2539,11 +2758,16 @@ class _HomeChartState extends State<_HomeChart>
 
   @override
   void dispose() {
+    _unlockTimer?.cancel();
     _draw.dispose();
     super.dispose();
   }
 
   void _select(int item) {
+    final allowed = _barMode
+        ? _unlockedGraphTabs.any((t) => t.id == item)
+        : _availableTabs.any((t) => t.id == item);
+    if (!allowed) return;
     setState(() {
       range = item;
       picked = null;
@@ -2558,7 +2782,10 @@ class _HomeChartState extends State<_HomeChart>
 
   void _pick(double dx, double width, int count) {
     if (count < 2 || width <= 8) return;
-    final t = ((dx - 4) / (width - 8)).clamp(0.0, 1.0);
+    // Bar chart leaves room for the Y-axis gutter on the left.
+    final left = _barMode ? 36.0 : 4.0;
+    final usable = (width - left - 8).clamp(1.0, width);
+    final t = ((dx - left) / usable).clamp(0.0, 1.0);
     setState(() => picked = (t * (count - 1)).round());
   }
 
@@ -2567,14 +2794,37 @@ class _HomeChartState extends State<_HomeChart>
     return v > 30 ? v : v * 18.0182;
   }
 
+  /// Capsule bar charts look best with a small set of thick bars.
+  List<GlucoseSample> _bucketForBars(List<GlucoseSample> samples, {int maxBars = 8}) {
+    if (samples.length <= maxBars) return samples;
+    final out = <GlucoseSample>[];
+    for (var i = 0; i < maxBars; i++) {
+      final start = (i * samples.length / maxBars).floor();
+      final end = (((i + 1) * samples.length / maxBars).floor())
+          .clamp(start + 1, samples.length);
+      // Represent each bucket by its last reading (closest to "now" in the slot).
+      out.add(samples[end - 1]);
+    }
+    return out;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final points = _pointsForRange(context);
+    final tabs = _barMode ? _unlockedGraphTabs : _availableTabs;
+    if (_barMode) {
+      if (range == 0 || tabs.every((t) => t.id != range)) {
+        range = 1; // default graph tab
+      }
+    } else if (tabs.isNotEmpty && tabs.every((t) => t.id != range)) {
+      range = tabs.first.id;
+    }
+    final rawPoints = _pointsForRange(context);
+    final points = _barMode ? _bucketForBars(rawPoints) : rawPoints;
     final values = points.map(_toMg).toList();
     final times = points.map((s) => s.measuredAt).toList();
     String shown(double mg) =>
         widget.mmol ? (mg / 18.0182).toStringAsFixed(1) : mg.round().toString();
-    // Live number must match controller.latest (same source as "Your glucose").
+    // Live tip matches Home card (5‑min cadence / reload via homeDisplayedLatest).
     final liveSample = range == 0 && widget.latest?.value != null
         ? widget.latest!
         : (points.isNotEmpty ? points.last : null);
@@ -2584,113 +2834,349 @@ class _HomeChartState extends State<_HomeChart>
         : (picked ?? values.length - 1).clamp(0, values.length - 1);
     final focusLabel = values.isEmpty
         ? ''
+        : _barMode
+        ? shown(values[focus])
         : '${shown(values[focus])}\n${DateFormat('h:mm a').format(times[focus])}';
     final delta = values.length < 2 ? 0.0 : values.last - values.first;
     final trend = delta.abs() < 8 ? 0 : delta.sign.toInt();
-    return Container(
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: AppColors.surfaceBorder),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    Widget chartToggle() {
+      Widget chip({
+        required IconData icon,
+        required String tip,
+        required bool selected,
+        required VoidCallback onTap,
+      }) {
+        return Tooltip(
+          message: tip,
+          child: Material(
+            color: selected ? AppColors.primary : AppColors.primarySoft,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.all(8),
+                child: Icon(
+                  icon,
+                  size: 18,
+                  color: selected ? Colors.white : AppColors.primary,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      return Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          SizedBox(
-            height: values.isNotEmpty || liveMg != null ? 250 : 190,
-            child: widget.warming
-                ? const Center(
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 24),
-                      child: Text(
-                        'Device is warming up. Live glucose will appear after the 2-hour calibration.',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: AppColors.primary,
-                          fontWeight: FontWeight.w700,
-                          height: 1.35,
+          chip(
+            icon: Icons.speed_rounded,
+            tip: 'Live gauge / line',
+            selected: !_barMode,
+            onTap: () {
+              if (_barMode) {
+                setState(() {
+                  _barMode = false;
+                  range = 0;
+                  picked = null;
+                  _pointsCacheKey = null;
+                });
+              }
+            },
+          ),
+          const SizedBox(width: 6),
+          chip(
+            icon: Icons.bar_chart_rounded,
+            tip: 'Bar chart — all readings',
+            selected: _barMode,
+            onTap: () {
+              if (!_barMode) {
+                setState(() {
+                  _barMode = true;
+                  // Always open graph on 10m; longer tabs unlock over time.
+                  range = 1;
+                  picked = null;
+                  _pointsCacheKey = null;
+                });
+                if (UiPerf.skipDecorativeMotion(context)) {
+                  _draw.value = 1;
+                } else {
+                  _draw.forward(from: 0);
+                }
+                unawaited(_loadServerRange());
+              }
+            },
+          ),
+        ],
+      );
+    }
+
+    Widget softRangeTabs() {
+      // Always show 10m / 30m / 1h / 6h; locked ranges stay visible but muted.
+      final items = _graphTabs;
+      if (items.isEmpty) return const SizedBox.shrink();
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF0F1F3),
+          borderRadius: BorderRadius.circular(24),
+        ),
+        child: Row(
+          children: [
+            for (final tab in items)
+              Expanded(
+                child: Builder(
+                  builder: (context) {
+                    final unlocked = _graphTabUnlocked(tab);
+                    final selected = range == tab.id && unlocked;
+                    return GestureDetector(
+                      onTap: unlocked
+                          ? () => _select(tab.id)
+                          : () {
+                              final need = tab.id == 2
+                                  ? '30 minutes'
+                                  : tab.id == 3
+                                  ? '1 hour'
+                                  : '6 hours';
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'Available after $need of sensor time',
+                                  ),
+                                  behavior: SnackBarBehavior.floating,
+                                  duration: const Duration(seconds: 2),
+                                ),
+                              );
+                            },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        curve: Curves.easeOut,
+                        margin: const EdgeInsets.symmetric(horizontal: 1),
+                        padding: const EdgeInsets.symmetric(vertical: 9),
+                        decoration: BoxDecoration(
+                          color: selected ? Colors.white : Colors.transparent,
+                          borderRadius: BorderRadius.circular(20),
+                          boxShadow: selected
+                              ? [
+                                  BoxShadow(
+                                    color:
+                                        Colors.black.withValues(alpha: 0.07),
+                                    blurRadius: 6,
+                                    offset: const Offset(0, 2),
+                                  ),
+                                ]
+                              : null,
                         ),
-                      ),
-                    ),
-                  )
-                : range == 0 && liveMg != null
-                ? GestureDetector(
-                    onTap: _noteSheet,
-                    child: _LiveGauge(
-                      mg: liveMg,
-                      text: shown(liveMg),
-                      unit: widget.mmol ? 'mmol/L' : 'mg/dL',
-                      low: widget.low,
-                      high: widget.high,
-                      trend: trend,
-                    ),
-                  )
-                : !widget.connected && values.isEmpty
-                ? GestureDetector(
-                    onTap: widget.onConnect,
-                    child: const Center(
-                      child: Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 24),
                         child: Text(
-                          'Device is not connected. Connect your device to see live glucose readings.',
+                          tab.label,
                           textAlign: TextAlign.center,
                           style: TextStyle(
-                            color: AppColors.danger,
-                            fontWeight: FontWeight.w700,
-                            height: 1.35,
+                            fontSize: 13,
+                            fontWeight:
+                                selected ? FontWeight.w800 : FontWeight.w600,
+                            color: selected
+                                ? const Color(0xFF1C1C1E)
+                                : unlocked
+                                ? const Color(0xFF8E8E93)
+                                : const Color(0xFFC7C7CC),
                           ),
                         ),
                       ),
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+
+    Widget paintChart(double progress, BoxConstraints constraints) {
+      final painter = _barMode
+          ? _BarPainter(
+              values: values,
+              times: times,
+              label: focusLabel,
+              index: focus,
+              low: widget.low,
+              high: widget.high,
+              progress: progress,
+              mmol: widget.mmol,
+            )
+          : _SparkPainter(
+              values: values,
+              times: times,
+              label: focusLabel,
+              index: focus,
+              low: widget.low,
+              high: widget.high,
+              marks: marks,
+              progress: progress,
+            );
+      return GestureDetector(
+        onTapDown: (details) => _pick(
+          details.localPosition.dx,
+          constraints.maxWidth,
+          values.length,
+        ),
+        child: CustomPaint(
+          painter: painter,
+          child: const SizedBox.expand(),
+        ),
+      );
+    }
+
+    final showBarPlot = _barMode && values.isNotEmpty;
+    final showLinePlot = !_barMode && range != 0 && values.length >= 2;
+    final showGauge = !_barMode && range == 0 && liveMg != null;
+
+    return Container(
+      padding: EdgeInsets.fromLTRB(14, 14, 14, _barMode ? 14 : 10),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(22),
+        border: _barMode ? null : Border.all(color: AppColors.surfaceBorder),
+        boxShadow: _barMode
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.06),
+                  blurRadius: 18,
+                  offset: const Offset(0, 8),
+                ),
+              ]
+            : null,
+      ),
+      child: Stack(
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (_barMode) ...[
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Glucose trend',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
                     ),
-                  )
-                : range == 0
-                ? const Center(
-                    child: Text(
-                      'Collecting live glucose readings',
-                      style: TextStyle(color: AppColors.textSecondary),
+                    if (widget.connected) chartToggle(),
+                  ],
+                ),
+                if (_graphTabs.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  softRangeTabs(),
+                ],
+              ] else
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Live readings',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
                     ),
-                  )
-                : values.length < 2
-                ? const Center(
-                    child: Text(
-                      'Collecting live glucose readings',
-                      style: TextStyle(color: AppColors.textSecondary),
-                    ),
-                  )
-                : LayoutBuilder(
-                    builder: (context, constraints) {
-                      Widget paint(double progress) => CustomPaint(
-                        painter: _SparkPainter(
-                          values: values,
-                          times: times,
-                          label: focusLabel,
-                          index: focus,
+                    if (widget.connected) ...[
+                      const SizedBox(width: 8),
+                      chartToggle(),
+                    ],
+                  ],
+                ),
+              const SizedBox(height: 12),
+              SizedBox(
+                height: values.isNotEmpty || liveMg != null ? 250 : 190,
+                child: !widget.connected
+                    ? GestureDetector(
+                        onTap: widget.onConnect,
+                        child: const Center(
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 24),
+                            child: Text(
+                              'Device is not connected. Connect your device to see live glucose readings.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: AppColors.danger,
+                                fontWeight: FontWeight.w700,
+                                height: 1.35,
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                    : showBarPlot
+                    ? LayoutBuilder(
+                        builder: (context, constraints) {
+                          return UiPerf.skipDecorativeMotion(context)
+                              ? paintChart(1.0, constraints)
+                              : AnimatedBuilder(
+                                  animation: _draw,
+                                  builder: (_, __) => paintChart(
+                                    Curves.easeOutCubic.transform(_draw.value),
+                                    constraints,
+                                  ),
+                                );
+                        },
+                      )
+                    : showGauge
+                    ? GestureDetector(
+                        onTap: _noteSheet,
+                        child: _LiveGauge(
+                          mg: liveMg!,
+                          text: shown(liveMg),
+                          unit: widget.mmol ? 'mmol/L' : 'mg/dL',
                           low: widget.low,
                           high: widget.high,
-                          marks: marks,
-                          progress: progress,
+                          trend: trend,
                         ),
-                        child: const SizedBox.expand(),
-                      );
-                      return GestureDetector(
-                        onTapDown: (details) => _pick(
-                          details.localPosition.dx,
-                          constraints.maxWidth,
-                          values.length,
+                      )
+                    : showLinePlot
+                    ? LayoutBuilder(
+                        builder: (context, constraints) {
+                          return UiPerf.skipDecorativeMotion(context)
+                              ? paintChart(1.0, constraints)
+                              : AnimatedBuilder(
+                                  animation: _draw,
+                                  builder: (_, __) => paintChart(
+                                    Curves.easeOutCubic.transform(_draw.value),
+                                    constraints,
+                                  ),
+                                );
+                        },
+                      )
+                    : Center(
+                        child: Text(
+                          _barMode
+                              ? 'No readings yet for the bar chart'
+                              : range == 0
+                              ? 'Collecting live glucose readings'
+                              : 'Collecting ${_currentTab.label} trend…',
+                          style: const TextStyle(
+                            color: AppColors.textSecondary,
+                          ),
                         ),
-                        child: UiPerf.skipDecorativeMotion(context)
-                            ? paint(1.0)
-                            : AnimatedBuilder(
-                                animation: _draw,
-                                builder: (_, __) => paint(
-                                  Curves.easeOutCubic.transform(_draw.value),
-                                ),
-                              ),
-                      );
-                    },
-                  ),
+                      ),
+              ),
+            ],
           ),
+          if (_loadingServer)
+            Positioned.fill(
+              child: ColoredBox(
+                color: AppColors.surface.withValues(alpha: 0.78),
+                child: const Center(
+                  child: AppLoadingMark(compact: true, message: 'Loading…'),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -2789,6 +3275,202 @@ class _GaugePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _GaugePainter oldDelegate) =>
       oldDelegate.mg != mg;
+}
+
+class _BarPainter extends CustomPainter {
+  _BarPainter({
+    required this.values,
+    required this.times,
+    required this.label,
+    required this.index,
+    required this.progress,
+    required this.low,
+    required this.high,
+    this.mmol = false,
+  });
+  final List<double> values;
+  final List<DateTime> times;
+  final String label;
+  final int index;
+  final double progress;
+  final double low;
+  final double high;
+  final bool mmol;
+
+  static const _accent = AppColors.primary;
+  static const _barIdle = Color(0xFFE6E7EA);
+  static const _grid = Color(0xFFD8D9DD);
+  static const _axis = Color(0xFFAEAEB2);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (values.isEmpty || size.width < 40 || size.height < 40) return;
+    const leftGutter = 36.0;
+    const bottomGutter = 26.0;
+    const topGutter = 36.0;
+    final plot = Rect.fromLTWH(
+      leftGutter,
+      topGutter,
+      size.width - leftGutter - 8,
+      size.height - topGutter - bottomGutter,
+    );
+
+    // Nice rounded scale around the readings (mg/dL domain).
+    final dataMin = values.reduce((a, b) => a < b ? a : b);
+    final dataMax = values.reduce((a, b) => a > b ? a : b);
+    var minV = (dataMin - 20).clamp(40.0, 300.0);
+    var maxV = (dataMax + 20).clamp(minV + 40.0, 400.0);
+    minV = (minV / 20).floor() * 20.0;
+    maxV = (maxV / 20).ceil() * 20.0;
+    if (maxV <= minV) maxV = minV + 40;
+    final span = maxV - minV;
+    double yOf(double v) =>
+        plot.bottom - ((v - minV) / span).clamp(0.0, 1.0) * plot.height;
+
+    // Dashed horizontal grid + Y labels (like the reference).
+    const ticks = 5;
+    final dashPaint = Paint()
+      ..color = _grid
+      ..strokeWidth = 1;
+    for (var i = 0; i <= ticks; i++) {
+      final v = maxV - (span * i / ticks);
+      final y = yOf(v);
+      _drawDashedLine(
+        canvas,
+        Offset(plot.left, y),
+        Offset(plot.right, y),
+        dashPaint,
+      );
+      final axisText = mmol
+          ? (v / 18.0182).toStringAsFixed(0)
+          : v.round().toString();
+      final tp = TextPainter(
+        text: TextSpan(
+          text: axisText,
+          style: const TextStyle(
+            color: _axis,
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        textDirection: ui.TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(plot.left - tp.width - 8, y - tp.height / 2));
+    }
+
+    final n = values.length;
+    final slot = plot.width / n;
+    // Thick capsule bars — width scales with count, fully rounded ends.
+    final barW = (slot * 0.55).clamp(10.0, 28.0);
+    final visible = (n * progress.clamp(0.0, 1.0)).ceil().clamp(1, n);
+    final focus = index.clamp(0, n - 1);
+    // Small lift off the baseline so capsules read as floating stadiums.
+    const baselinePad = 4.0;
+
+    for (var i = 0; i < visible; i++) {
+      final v = values[i];
+      final cx = plot.left + slot * i + slot / 2;
+      final top = yOf(v).clamp(plot.top, plot.bottom - baselinePad - barW);
+      final bottom = plot.bottom - baselinePad;
+      final radius = barW / 2;
+      final rect = RRect.fromRectAndRadius(
+        Rect.fromLTRB(cx - barW / 2, top, cx + barW / 2, bottom),
+        Radius.circular(radius),
+      );
+      canvas.drawRRect(
+        rect,
+        Paint()..color = i == focus ? _accent : _barIdle,
+      );
+    }
+
+    // Lime speech-bubble tooltip above the active bar.
+    final lastCx = plot.left + slot * focus + slot / 2;
+    final lastTop =
+        yOf(values[focus]).clamp(plot.top, plot.bottom - baselinePad - barW);
+    final tip = TextPainter(
+      text: TextSpan(
+        text: label.isEmpty ? values[focus].round().toString() : label,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 13,
+          fontWeight: FontWeight.w800,
+          height: 1.1,
+        ),
+      ),
+      textDirection: ui.TextDirection.ltr,
+    )..layout();
+    const tipPadX = 12.0;
+    const tipPadY = 7.0;
+    final tipW = tip.width + tipPadX * 2;
+    final tipH = tip.height + tipPadY * 2;
+    final tipLeft = (lastCx - tipW / 2).clamp(4.0, size.width - tipW - 4);
+    final tipTop = (lastTop - tipH - 14).clamp(2.0, size.height);
+    final tipRect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(tipLeft, tipTop, tipW, tipH),
+      const Radius.circular(12),
+    );
+    canvas.drawRRect(tipRect, Paint()..color = _accent);
+    // Little caret pointing down to the bar.
+    final caret = Path()
+      ..moveTo(lastCx - 6, tipTop + tipH - 0.5)
+      ..lineTo(lastCx, tipTop + tipH + 7)
+      ..lineTo(lastCx + 6, tipTop + tipH - 0.5)
+      ..close();
+    canvas.drawPath(caret, Paint()..color = _accent);
+    tip.paint(canvas, Offset(tipLeft + tipPadX, tipTop + tipPadY));
+
+    // X labels under every bar (compact time).
+    for (var i = 0; i < n; i++) {
+      final text = _xLabel(times[i], times);
+      final tp = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: TextStyle(
+            color: i == focus ? const Color(0xFF1C1C1E) : _axis,
+            fontSize: 11,
+            fontWeight: i == focus ? FontWeight.w700 : FontWeight.w600,
+          ),
+        ),
+        textDirection: ui.TextDirection.ltr,
+      )..layout(maxWidth: slot);
+      final cx = plot.left + slot * i + slot / 2;
+      final x = (cx - tp.width / 2).clamp(0.0, size.width - tp.width);
+      tp.paint(canvas, Offset(x, size.height - tp.height));
+    }
+  }
+
+  String _xLabel(DateTime t, List<DateTime> all) {
+    if (all.length >= 2) {
+      final span = all.last.difference(all.first).abs();
+      if (span >= const Duration(days: 1)) {
+        return DateFormat('E').format(t).substring(0, 1);
+      }
+    }
+    return DateFormat('h:mm').format(t);
+  }
+
+  void _drawDashedLine(Canvas canvas, Offset a, Offset b, Paint paint) {
+    const dash = 4.0;
+    const gap = 4.0;
+    final total = (b.dx - a.dx).abs();
+    var x = a.dx;
+    while (x < b.dx) {
+      final end = math.min(x + dash, b.dx);
+      canvas.drawLine(Offset(x, a.dy), Offset(end, a.dy), paint);
+      x += dash + gap;
+      if (x >= a.dx + total) break;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BarPainter oldDelegate) =>
+      oldDelegate.values != values ||
+      oldDelegate.label != label ||
+      oldDelegate.index != index ||
+      oldDelegate.progress != progress ||
+      oldDelegate.low != low ||
+      oldDelegate.high != high ||
+      oldDelegate.mmol != mmol;
 }
 
 class _SparkPainter extends CustomPainter {

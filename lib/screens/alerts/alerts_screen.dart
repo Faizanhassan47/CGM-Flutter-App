@@ -541,6 +541,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                                 height: 22,
                                 child: CircularProgressIndicator(
                                   strokeWidth: 2,
+                                  color: AppColors.primary,
                                 ),
                               )
                             : const Text('Load more alerts'),

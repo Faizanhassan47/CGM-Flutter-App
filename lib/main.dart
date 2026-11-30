@@ -18,7 +18,7 @@ import 'services/notification_service.dart';
 import 'services/app_update_service.dart';
 import 'screens/app_update_gate.dart';
 import 'state/app_controller.dart';
-import 'widgets/brand_header.dart';
+import 'widgets/app_loading.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -192,28 +192,37 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
           if (controller.loading && !controller.sdkReady) {
             return const SplashView();
           }
+
+          final Widget screen;
           if (controller.needsEmailVerification) {
-            return EmailVerificationScreen(
+            screen = EmailVerificationScreen(
               controller: controller,
               email: controller.pendingEmailVerification!,
             );
-          }
-          if (!controller.authenticated) {
-            if (_welcomeSeen == null) return const SplashView();
-            if (_welcomeSeen == false) {
-              return WelcomeScreen(onDone: _finishWelcome);
+          } else if (!controller.authenticated) {
+            if (_welcomeSeen == null) {
+              screen = const SplashView();
+            } else if (_welcomeSeen == false) {
+              screen = WelcomeScreen(onDone: _finishWelcome);
+            } else {
+              screen = LoginScreen(controller: controller);
             }
-            return LoginScreen(controller: controller);
+          } else if (!controller.profileCompleted) {
+            screen = PatientProfileSetupScreen(controller: controller);
+          } else if (controller.needsDeviceSetup) {
+            screen = DeviceOnboardingGate(controller: controller);
+          } else {
+            screen = MainShell(controller: controller);
           }
-          // Incomplete profile → profile setup
-          if (!controller.profileCompleted) {
-            return PatientProfileSetupScreen(controller: controller);
-          }
-          // No paired device → pairing guide → device setup
-          if (controller.needsDeviceSetup) {
-            return DeviceOnboardingGate(controller: controller);
-          }
-          return MainShell(controller: controller);
+
+          // Uniform branded busy overlay (same mark as splash / post-login).
+          if (screen is SplashView) return screen;
+          return AppBusyGate(
+            busyListenable: controller.busyRevision,
+            isBusy: () => controller.isAppBusy && controller.sdkReady,
+            message: controller.authenticated ? 'Loading…' : 'Signing in…',
+            child: screen,
+          );
         },
       ),
     );
@@ -246,68 +255,9 @@ class _FadePageTransition extends PageTransitionsBuilder {
   }
 }
 
-class SplashView extends StatefulWidget {
+class SplashView extends StatelessWidget {
   const SplashView({super.key});
 
   @override
-  State<SplashView> createState() => _SplashViewState();
-}
-
-class _SplashViewState extends State<SplashView>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _animController;
-  late final Animation<double> _fade;
-  late final Animation<double> _scale;
-
-  @override
-  void initState() {
-    super.initState();
-    _animController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 900),
-    );
-    _fade = CurvedAnimation(parent: _animController, curve: Curves.easeOut);
-    _scale = Tween<double>(begin: 0.92, end: 1.0).animate(
-      CurvedAnimation(parent: _animController, curve: Curves.easeOutBack),
-    );
-    _animController.forward();
-  }
-
-  @override
-  void dispose() {
-    _animController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppColors.surface,
-      body: Center(
-        child: FadeTransition(
-          opacity: _fade,
-          child: ScaleTransition(
-            scale: _scale,
-            child: const Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                BrandHeader(),
-                SizedBox(height: 36),
-                SizedBox(
-                  width: 26,
-                  height: 26,
-                  child: CircularProgressIndicator(
-                    valueColor: AlwaysStoppedAnimation<Color>(
-                      AppTheme.primaryPurple,
-                    ),
-                    strokeWidth: 2.5,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => const AppLoadingView();
 }

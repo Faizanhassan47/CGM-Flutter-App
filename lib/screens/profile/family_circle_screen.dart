@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../../core/app_theme.dart';
 import '../../core/ui_perf.dart';
 import '../../state/app_controller.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/custom_text_field.dart';
 import '../../widgets/page_top_bar.dart';
 import '../../widgets/pill_button.dart';
@@ -324,7 +325,7 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
                     if (snapshot.connectionState == ConnectionState.waiting) {
                       return const SizedBox(
                         height: 250,
-                        child: Center(child: CircularProgressIndicator()),
+                        child: AppLoadingBody(message: 'Loading…'),
                       );
                     }
                     if (snapshot.hasError || !snapshot.hasData) {
@@ -1471,7 +1472,6 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
               ),
               const SizedBox(height: 20),
               PillButton(
-                variant: PillButtonVariant.cyan,
                 text: 'Join family',
                 loading: widget.controller.loading,
                 onPressed: _onJoin,

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../core/app_theme.dart';
 import '../../services/api_service.dart';
+import '../../widgets/app_loading.dart';
 import '../../widgets/page_top_bar.dart';
 import '../../services/notification_service.dart';
 import 'meal_reminders_screen.dart';
@@ -73,8 +74,9 @@ class _ReminderSettingsScreenState extends State<ReminderSettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading)
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (loading) {
+      return const Scaffold(body: AppLoadingBody(message: 'Loading…'));
+    }
     return Scaffold(
       backgroundColor: AppColors.background,
       body: SafeArea(

@@ -340,7 +340,9 @@ class _DietAssistantScreenState extends State<DietAssistantScreen> {
             ? const Center(
                 child: Padding(
                   padding: EdgeInsets.all(12),
-                  child: CircularProgressIndicator(),
+                  child: CircularProgressIndicator(
+                    color: AppColors.primary,
+                  ),
                 ),
               )
             : Text(
