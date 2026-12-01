@@ -584,8 +584,8 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
           SnackBar(
             content: Text(
               enable
-                  ? 'Enabled notifications for member.'
-                  : 'Muted notifications for member.',
+                  ? 'This member will receive circle glucose alerts.'
+                  : 'This member will no longer receive circle glucose alerts.',
             ),
             backgroundColor: AppTheme.primaryPurple,
           ),

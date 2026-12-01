@@ -7,7 +7,7 @@ import 'package:intl/intl.dart';
 import '../../../core/app_theme.dart';
 import '../models/overlay_glucose_data.dart';
 
-/// Capsule bar chart matching Home chart mode.
+/// Line trend chart matching Home trend mode.
 class OverlayGlucoseChart extends StatefulWidget {
   const OverlayGlucoseChart({
     super.key,
@@ -51,13 +51,13 @@ class _OverlayGlucoseChartState extends State<OverlayGlucoseChart> {
 
   List<({DateTime t, double mg})> _bucket(
     List<({DateTime t, double mg})> samples, {
-    int maxBars = 8,
+    int maxPoints = 36,
   }) {
-    if (samples.length <= maxBars) return samples;
+    if (samples.length <= maxPoints) return samples;
     final out = <({DateTime t, double mg})>[];
-    for (var i = 0; i < maxBars; i++) {
-      final start = (i * samples.length / maxBars).floor();
-      final end = (((i + 1) * samples.length / maxBars).floor())
+    for (var i = 0; i < maxPoints; i++) {
+      final start = (i * samples.length / maxPoints).floor();
+      final end = (((i + 1) * samples.length / maxPoints).floor())
           .clamp(start + 1, samples.length);
       out.add(samples[end - 1]);
     }
@@ -101,18 +101,16 @@ class _OverlayGlucoseChartState extends State<OverlayGlucoseChart> {
             behavior: HitTestBehavior.opaque,
             onTapDown: (details) {
               final n = values.length;
-              if (n == 0) return;
+              if (n < 2) return;
               const leftGutter = 28.0;
               final plotW = constraints.maxWidth - leftGutter - 6;
               if (plotW <= 0) return;
-              final slot = plotW / n;
-              final i = ((details.localPosition.dx - leftGutter) / slot)
-                  .floor()
-                  .clamp(0, n - 1);
-              setState(() => _picked = i);
+              final t = ((details.localPosition.dx - leftGutter) / plotW)
+                  .clamp(0.0, 1.0);
+              setState(() => _picked = (t * (n - 1)).round());
             },
             child: CustomPaint(
-              painter: _OverlayBarPainter(
+              painter: _OverlayTrendPainter(
                 values: values,
                 times: times,
                 label: label,
@@ -130,8 +128,8 @@ class _OverlayGlucoseChartState extends State<OverlayGlucoseChart> {
   }
 }
 
-class _OverlayBarPainter extends CustomPainter {
-  _OverlayBarPainter({
+class _OverlayTrendPainter extends CustomPainter {
+  _OverlayTrendPainter({
     required this.values,
     required this.times,
     required this.label,
@@ -150,7 +148,6 @@ class _OverlayBarPainter extends CustomPainter {
   final bool mmol;
 
   static const _accent = AppColors.primary;
-  static const _barIdle = Color(0xFFE6E7EA);
   static const _grid = Color(0xFFD8D9DD);
   static const _axis = Color(0xFFAEAEB2);
 
@@ -177,6 +174,9 @@ class _OverlayBarPainter extends CustomPainter {
     final span = maxV - minV;
     double yOf(double v) =>
         plot.bottom - ((v - minV) / span).clamp(0.0, 1.0) * plot.height;
+    double xOf(int i) => values.length == 1
+        ? plot.center.dx
+        : plot.left + plot.width * i / (values.length - 1);
 
     const ticks = 4;
     final dashPaint = Paint()
@@ -207,31 +207,69 @@ class _OverlayBarPainter extends CustomPainter {
       tp.paint(canvas, Offset(plot.left - tp.width - 6, y - tp.height / 2));
     }
 
-    final n = values.length;
-    final slot = plot.width / n;
-    final barW = (slot * 0.55).clamp(8.0, 22.0);
-    final focus = index.clamp(0, n - 1);
-    const baselinePad = 3.0;
+    final bandTop = yOf(high).clamp(plot.top, plot.bottom);
+    final bandBottom = yOf(low).clamp(plot.top, plot.bottom);
+    canvas.drawRect(
+      Rect.fromLTRB(
+        plot.left,
+        math.min(bandTop, bandBottom),
+        plot.right,
+        math.max(bandTop, bandBottom),
+      ),
+      Paint()..color = AppColors.success.withValues(alpha: 0.12),
+    );
 
-    for (var i = 0; i < n; i++) {
-      final v = values[i];
-      final cx = plot.left + slot * i + slot / 2;
-      final top = yOf(v).clamp(plot.top, plot.bottom - baselinePad - barW);
-      final bottom = plot.bottom - baselinePad;
-      final radius = barW / 2;
-      final rect = RRect.fromRectAndRadius(
-        Rect.fromLTRB(cx - barW / 2, top, cx + barW / 2, bottom),
-        Radius.circular(radius),
-      );
-      canvas.drawRRect(
-        rect,
-        Paint()..color = i == focus ? _accent : _barIdle,
+    final n = values.length;
+    final focus = index.clamp(0, n - 1);
+    final points = <Offset>[
+      for (var i = 0; i < n; i++) Offset(xOf(i), yOf(values[i])),
+    ];
+
+    final linePath = Path()..moveTo(points.first.dx, points.first.dy);
+    for (var i = 1; i < points.length; i++) {
+      linePath.lineTo(points[i].dx, points[i].dy);
+    }
+
+    if (points.length >= 2) {
+      final fill = Path.from(linePath)
+        ..lineTo(points.last.dx, plot.bottom)
+        ..lineTo(points.first.dx, plot.bottom)
+        ..close();
+      canvas.drawPath(
+        fill,
+        Paint()
+          ..shader = ui.Gradient.linear(
+            Offset(plot.left, plot.top),
+            Offset(plot.left, plot.bottom),
+            [
+              _accent.withValues(alpha: 0.2),
+              _accent.withValues(alpha: 0.02),
+            ],
+          ),
       );
     }
 
-    final lastCx = plot.left + slot * focus + slot / 2;
-    final lastTop =
-        yOf(values[focus]).clamp(plot.top, plot.bottom - baselinePad - barW);
+    canvas.drawPath(
+      linePath,
+      Paint()
+        ..color = _accent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.4
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+
+    final focusPt = points[focus];
+    canvas.drawLine(
+      Offset(focusPt.dx, focusPt.dy),
+      Offset(focusPt.dx, plot.bottom),
+      Paint()
+        ..color = _grid
+        ..strokeWidth = 1,
+    );
+    canvas.drawCircle(focusPt, 4.8, Paint()..color = _accent);
+    canvas.drawCircle(focusPt, 2.1, Paint()..color = Colors.white);
+
     final tip = TextPainter(
       text: TextSpan(
         text: label,
@@ -248,36 +286,38 @@ class _OverlayBarPainter extends CustomPainter {
     const tipPadY = 5.0;
     final tipW = tip.width + tipPadX * 2;
     final tipH = tip.height + tipPadY * 2;
-    final tipLeft = (lastCx - tipW / 2).clamp(2.0, size.width - tipW - 2);
-    final tipTop = (lastTop - tipH - 10).clamp(1.0, size.height);
+    final tipLeft = (focusPt.dx - tipW / 2).clamp(2.0, size.width - tipW - 2);
+    final tipTop = (focusPt.dy - tipH - 10).clamp(1.0, size.height);
     final tipRect = RRect.fromRectAndRadius(
       Rect.fromLTWH(tipLeft, tipTop, tipW, tipH),
       const Radius.circular(10),
     );
     canvas.drawRRect(tipRect, Paint()..color = _accent);
     final caret = Path()
-      ..moveTo(lastCx - 5, tipTop + tipH - 0.5)
-      ..lineTo(lastCx, tipTop + tipH + 5)
-      ..lineTo(lastCx + 5, tipTop + tipH - 0.5)
+      ..moveTo(focusPt.dx - 5, tipTop + tipH - 0.5)
+      ..lineTo(focusPt.dx, tipTop + tipH + 5)
+      ..lineTo(focusPt.dx + 5, tipTop + tipH - 0.5)
       ..close();
     canvas.drawPath(caret, Paint()..color = _accent);
     tip.paint(canvas, Offset(tipLeft + tipPadX, tipTop + tipPadY));
 
-    for (var i = 0; i < n; i++) {
-      final text = DateFormat('h:mm').format(times[i]);
+    final labelCount = math.min(4, n);
+    for (var i = 0; i < labelCount; i++) {
+      final idx =
+          labelCount == 1 ? 0 : ((n - 1) * i / (labelCount - 1)).round();
+      final text = DateFormat('h:mm').format(times[idx]);
       final tp = TextPainter(
         text: TextSpan(
           text: text,
           style: TextStyle(
-            color: i == focus ? const Color(0xFF1C1C1E) : _axis,
+            color: idx == focus ? const Color(0xFF1C1C1E) : _axis,
             fontSize: 8,
-            fontWeight: i == focus ? FontWeight.w700 : FontWeight.w600,
+            fontWeight: idx == focus ? FontWeight.w700 : FontWeight.w600,
           ),
         ),
         textDirection: ui.TextDirection.ltr,
-      )..layout(maxWidth: slot);
-      final cx = plot.left + slot * i + slot / 2;
-      final x = (cx - tp.width / 2).clamp(0.0, size.width - tp.width);
+      )..layout();
+      final x = (xOf(idx) - tp.width / 2).clamp(0.0, size.width - tp.width);
       tp.paint(canvas, Offset(x, size.height - tp.height));
     }
   }
@@ -296,7 +336,7 @@ class _OverlayBarPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _OverlayBarPainter oldDelegate) =>
+  bool shouldRepaint(covariant _OverlayTrendPainter oldDelegate) =>
       oldDelegate.values != values ||
       oldDelegate.times != times ||
       oldDelegate.label != label ||

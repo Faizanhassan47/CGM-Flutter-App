@@ -6,9 +6,6 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
 enum CircleReportType {
-  /// Every reading in the period; out-of-range values shown in red.
-  allData,
-
   /// One-hour interval averages across the period.
   hourlyInterval,
 
@@ -27,22 +24,18 @@ class ReportRange {
 
 extension CircleReportTypeLabel on CircleReportType {
   String get title => switch (this) {
-        CircleReportType.allData => 'All data report',
         CircleReportType.hourlyInterval => '1-hour interval report',
         CircleReportType.average => 'Average report',
       };
 
   String get subtitle => switch (this) {
-        CircleReportType.allData =>
-          'Every reading · out-of-range values marked in red',
         CircleReportType.hourlyInterval =>
           'Hour-by-hour averages for the selected period',
         CircleReportType.average =>
-          'Period averages · unstable time windows listed',
+          'Period averages and unstable time windows',
       };
 
   String get fileTag => switch (this) {
-        CircleReportType.allData => 'AllData',
         CircleReportType.hourlyInterval => 'Hourly',
         CircleReportType.average => 'Average',
       };
@@ -196,19 +189,45 @@ class ReportPdfService {
     );
   }
 
+  /// Strip fancy dashes / bullets that Helvetica cannot draw (shows as boxes).
+  static String _safe(String input) {
+    return input
+        .replaceAll('\u2013', '-') // en-dash
+        .replaceAll('\u2014', '-') // em-dash
+        .replaceAll('\u2012', '-') // figure dash
+        .replaceAll('\u2212', '-') // minus
+        .replaceAll('\u00B7', '|') // middle dot
+        .replaceAll('\u2022', '*')
+        .replaceAll('\u2026', '...')
+        .replaceAll('\u00A0', ' ');
+  }
+
+  static String _periodLabel(DateTime start, DateTime end) => _safe(
+        '${DateFormat('dd MMM').format(start)} to ${DateFormat('dd MMM yyyy').format(end)}',
+      );
+
+  static String _hourLabel(DateTime hourStart) {
+    final hourEnd = hourStart.add(const Duration(hours: 1));
+    return _safe(
+      '${DateFormat('dd MMM').format(hourStart)}  ${DateFormat('HH:mm').format(hourStart)} to ${DateFormat('HH:mm').format(hourEnd)}',
+    );
+  }
+
   static Future<Uint8List> build({
     required CircleReportMetrics metrics,
     CircleReportType type = CircleReportType.average,
   }) async {
+    // Embed Unicode-capable fonts so separators and locale text never tofu.
+    final base = await PdfGoogleFonts.notoSansRegular();
+    final bold = await PdfGoogleFonts.notoSansBold();
     final document = pw.Document(
       title: 'Circle CGM ${type.title}',
       author: 'Circle Health',
       subject: type.subtitle,
+      theme: pw.ThemeData.withFont(base: base, bold: bold),
     );
 
     switch (type) {
-      case CircleReportType.allData:
-        _buildAllDataPages(document, metrics);
       case CircleReportType.hourlyInterval:
         _buildHourlyPages(document, metrics);
       case CircleReportType.average:
@@ -306,8 +325,6 @@ class ReportPdfService {
           ),
         );
 
-    final range =
-        '${DateFormat('dd MMM').format(m.start)} – ${DateFormat('dd MMM yyyy').format(m.end)}';
     return pw.Container(
       padding: const pw.EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: pw.BoxDecoration(
@@ -316,9 +333,9 @@ class ReportPdfService {
       ),
       child: pw.Row(
         children: [
-          cell('PATIENT', m.patientName),
-          cell('DEVICE', m.deviceName),
-          cell('PERIOD', range),
+          cell('PATIENT', _safe(m.patientName)),
+          cell('DEVICE', _safe(m.deviceName)),
+          cell('PERIOD', _periodLabel(m.start, m.end)),
           cell('READINGS', NumberFormat('#,###').format(m.totalReadings)),
         ],
       ),
@@ -468,7 +485,7 @@ class ReportPdfService {
     return pw.Padding(
       padding: const pw.EdgeInsets.symmetric(vertical: 4, horizontal: 4),
       child: pw.Text(
-        text,
+        _safe(text),
         style: pw.TextStyle(
           fontSize: 8,
           fontWeight: weight ?? (alert ? pw.FontWeight.bold : pw.FontWeight.normal),
@@ -479,83 +496,7 @@ class ReportPdfService {
   }
 
   // ---------------------------------------------------------------------------
-  // 1) ALL DATA — every reading, red if unstable
-  // ---------------------------------------------------------------------------
-
-  static void _buildAllDataPages(
-    pw.Document document,
-    CircleReportMetrics m,
-  ) {
-    final readings = List<ReportReadingRow>.from(m.readings)
-      ..sort((a, b) => a.time.compareTo(b.time));
-
-    document.addPage(
-      pw.MultiPage(
-        pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.fromLTRB(32, 26, 32, 26),
-        header: (c) => _header(
-          badge: 'ALL DATA REPORT',
-          subtitle: '${m.totalDays}-DAY READINGS',
-        ),
-        footer: (c) => _footer(c, 'All data report'),
-        build: (context) => [
-          pw.SizedBox(height: 10),
-          pw.Text(
-            'All glucose readings',
-            style: pw.TextStyle(
-              fontSize: 22,
-              fontWeight: pw.FontWeight.bold,
-              color: _navy,
-            ),
-          ),
-          pw.SizedBox(height: 3),
-          pw.Text(
-            'Complete reading list for the selected period. Unstable values are highlighted in red.',
-            style: const pw.TextStyle(fontSize: 9, color: _muted),
-          ),
-          pw.SizedBox(height: 10),
-          _patientBar(m),
-          pw.SizedBox(height: 10),
-          _metricStrip(m),
-          pw.SizedBox(height: 10),
-          _legendRed(),
-          pw.SizedBox(height: 12),
-          if (readings.isEmpty)
-            pw.Text(
-              'No readings available for this period.',
-              style: const pw.TextStyle(fontSize: 10, color: _muted),
-            )
-          else
-            pw.Table(
-              border: pw.TableBorder.all(color: _border, width: 0.5),
-              columnWidths: {
-                0: const pw.FlexColumnWidth(2.4),
-                1: const pw.FlexColumnWidth(1.4),
-                2: const pw.FlexColumnWidth(1.6),
-                3: const pw.FlexColumnWidth(1.4),
-              },
-              children: [
-                _tableHeader(const ['TIME', 'mg/dL', 'STATUS', 'FLAG']),
-                ...readings.map((r) {
-                  final alert = r.isUnstable;
-                  return pw.TableRow(
-                    children: [
-                      _cell(DateFormat('dd MMM yyyy  HH:mm').format(r.time)),
-                      _cell('${r.mgDl.round()}', alert: alert, weight: pw.FontWeight.bold),
-                      _cell(r.status, alert: alert),
-                      _cell(alert ? 'Not well' : 'OK', alert: alert),
-                    ],
-                  );
-                }),
-              ],
-            ),
-        ],
-      ),
-    );
-  }
-
-  // ---------------------------------------------------------------------------
-  // 2) HOURLY INTERVAL — one-hour buckets
+  // HOURLY INTERVAL — one-hour buckets
   // ---------------------------------------------------------------------------
 
   static void _buildHourlyPages(
@@ -605,13 +546,13 @@ class ReportPdfService {
             pw.Table(
               border: pw.TableBorder.all(color: _border, width: 0.5),
               columnWidths: {
-                0: const pw.FlexColumnWidth(2.6),
-                1: const pw.FlexColumnWidth(1.2),
-                2: const pw.FlexColumnWidth(1.1),
-                3: const pw.FlexColumnWidth(1.1),
-                4: const pw.FlexColumnWidth(1.2),
-                5: const pw.FlexColumnWidth(1.1),
-                6: const pw.FlexColumnWidth(1.3),
+                0: const pw.FlexColumnWidth(3.2),
+                1: const pw.FlexColumnWidth(1.1),
+                2: const pw.FlexColumnWidth(1.0),
+                3: const pw.FlexColumnWidth(1.0),
+                4: const pw.FlexColumnWidth(1.1),
+                5: const pw.FlexColumnWidth(0.9),
+                6: const pw.FlexColumnWidth(1.2),
               },
               children: [
                 _tableHeader(const [
@@ -625,11 +566,9 @@ class ReportPdfService {
                 ]),
                 ...hours.map((h) {
                   final alert = h.unstable;
-                  final label =
-                      '${DateFormat('dd MMM').format(h.hourStart)}  ${DateFormat('HH:mm').format(h.hourStart)}–${DateFormat('HH:mm').format(h.hourStart.add(const Duration(hours: 1)))}';
                   return pw.TableRow(
                     children: [
-                      _cell(label, alert: alert),
+                      _cell(_hourLabel(h.hourStart), alert: alert),
                       _cell('${h.avgGlucose}', alert: alert, weight: pw.FontWeight.bold),
                       _cell('${h.minGlucose}', alert: alert),
                       _cell('${h.maxGlucose}', alert: alert),
@@ -752,8 +691,9 @@ class ReportPdfService {
               children: [
                 _tableHeader(const ['WHEN', 'REASON', 'AVG', 'READINGS']),
                 ...unstable.map((u) {
-                  final when =
-                      '${DateFormat('dd MMM yyyy HH:mm').format(u.start)} – ${DateFormat('HH:mm').format(u.end)}';
+                  final when = _safe(
+                    '${DateFormat('dd MMM yyyy HH:mm').format(u.start)} to ${DateFormat('HH:mm').format(u.end)}',
+                  );
                   return pw.TableRow(
                     children: [
                       _cell(when, alert: true),

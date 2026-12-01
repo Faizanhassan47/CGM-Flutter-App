@@ -210,6 +210,40 @@ class AppController extends ChangeNotifier {
     return end != null && DateTime.now().isBefore(end);
   }
 
+  static const sensorLifeDays = 14;
+
+  /// Earliest known sensor start (backend session, then local wear).
+  DateTime? get sensorLifeStartedAt {
+    final s = activeSensor;
+    if (s != null) {
+      final fromApi = DeviceTime.parseApi(
+        s['startedAt'] ?? s['StartedAt'] ?? s['activatedAt'] ?? s['ActivatedAt'],
+      );
+      if (fromApi != null) return fromApi;
+    }
+    return wear?.activatedAt.toLocal();
+  }
+
+  /// Dynamic days left on the 14‑day sensor life (counts down each calendar day).
+  int get sensorLifeRemainingDays {
+    final started = sensorLifeStartedAt;
+    if (started != null) {
+      final elapsed = DateTime.now().difference(started).inDays;
+      return (sensorLifeDays - elapsed).clamp(0, sensorLifeDays);
+    }
+    final statusDays = deviceStatus?.remainingDays;
+    if (statusDays != null) {
+      return statusDays.clamp(0, sensorLifeDays);
+    }
+    return sensorLifeDays;
+  }
+
+  /// 0–100% of sensor life remaining.
+  int get sensorLifePercent {
+    final left = sensorLifeRemainingDays;
+    return ((left / sensorLifeDays) * 100).round().clamp(0, 100);
+  }
+
   /// Cached absolute warmup deadline so closing the app never pauses the clock.
   DateTime? _cachedWarmupEndsAt;
   String? _cachedWarmupSerial;
@@ -386,6 +420,7 @@ class AppController extends ChangeNotifier {
   DateTime? _lastLocalAlertAt;
   String? _lastLocalAlertType;
   Timer? _uploadQueueTimer;
+  Timer? _familyAlertPollTimer;
   bool _uploadQueueFlushing = false;
   Future<void>? _uploadEnqueueChain;
   static const _uploadQueueKey = 'glucose_upload_queue_v1';
@@ -492,10 +527,31 @@ class AppController extends ChangeNotifier {
         pushEnabled: pushNotifications,
       ),
     );
+    unawaited(
+      NotificationService.instance.syncPushToken(
+        apiService: api,
+        enabled: pushNotifications,
+      ),
+    );
+    _startFamilyAlertPolling();
     unawaited(_restoreWellnessReminders());
     // Push any offline queue as soon as the network is reachable.
     unawaited(flushPendingUploads());
     unawaited(_initFloatingWidget());
+  }
+
+  /// Caregivers don't get BLE local alerts — poll so circle alerts still notify.
+  void _startFamilyAlertPolling() {
+    _familyAlertPollTimer?.cancel();
+    _familyAlertPollTimer = Timer.periodic(const Duration(seconds: 45), (_) {
+      if (!authenticated) return;
+      unawaited(loadAlerts(pageSize: 25));
+    });
+  }
+
+  void _stopFamilyAlertPolling() {
+    _familyAlertPollTimer?.cancel();
+    _familyAlertPollTimer = null;
   }
 
   Future<void> _initFloatingWidget() async {
@@ -1219,6 +1275,7 @@ class AppController extends ChangeNotifier {
       alertsPage = 1;
       family = null;
       familyMembers = [];
+      _stopFamilyAlertPolling();
       await _clearDeviceSetupSkipped();
       await _clearUploadQueue();
       await api.clearBackendBinding();
@@ -1619,7 +1676,7 @@ class AppController extends ChangeNotifier {
   Future<void> refreshHistory() async {
     if (!sdkReady) return;
     history = await CgmSdk.query(
-      from: DateTime.now().subtract(const Duration(hours: 6)),
+      from: DateTime.now().subtract(const Duration(hours: 24)),
       limit: _maxUiHistory,
     );
     _trimHistory();
@@ -1689,7 +1746,7 @@ class AppController extends ChangeNotifier {
             measuring: info.measuring,
             flashFull: prev?.flashFull ?? false,
             warmupRemainingMin: prev?.warmupRemainingMin ?? 0,
-            remainingDays: prev?.remainingDays ?? 0,
+            remainingDays: sensorLifeRemainingDays,
             abnormal: prev?.abnormal,
           );
         } catch (e) {
@@ -1738,7 +1795,8 @@ class AppController extends ChangeNotifier {
   static const _uiNotifyMinInterval = Duration(milliseconds: 3000);
   /// Short local window for live UI (~2GB RAM). Longer ranges use
   /// paginated `GET /api/Glucose/history`.
-  static const _maxUiHistory = 180;
+  /// Keep a full calendar day of ~1‑min samples for Home chart after reconnect.
+  static const _maxUiHistory = 1600;
 
   /// Map a server history row (mg/dL) into an SDK sample (mmol/L).
   static GlucoseSample? sampleFromServerRow(Map<String, dynamic> row) {
@@ -1871,21 +1929,30 @@ class AppController extends ChangeNotifier {
   }
 
   /// Pull recent server rows (same source as History) into the Home buffer.
-  Future<void> hydrateRecentGlucoseFromServer({int hours = 6}) async {
+  Future<void> hydrateRecentGlucoseFromServer({int hours = 24}) async {
     if (!authenticated) return;
     try {
-      final page = await api.getGlucoseHistory(
-        hours: hours,
-        page: 1,
-        pageSize: _maxUiHistory,
-      );
-      final rawItems = page['items'];
-      if (rawItems is! List || rawItems.isEmpty) return;
+      // Paginate — API caps pageSize at 250; a full day needs more than one page.
       final mapped = <GlucoseSample>[];
-      for (final row in rawItems) {
-        if (row is! Map) continue;
-        final sample = sampleFromServerRow(Map<String, dynamic>.from(row));
-        if (sample != null && sample.value != null) mapped.add(sample);
+      var pageNum = 1;
+      var hasMore = true;
+      while (hasMore && pageNum <= 8) {
+        final page = await api.getGlucoseHistory(
+          hours: hours,
+          page: pageNum,
+          pageSize: 250,
+        );
+        final rawItems = page['items'];
+        if (rawItems is List) {
+          for (final row in rawItems) {
+            if (row is! Map) continue;
+            final sample = sampleFromServerRow(Map<String, dynamic>.from(row));
+            if (sample != null && sample.value != null) mapped.add(sample);
+          }
+        }
+        hasMore = page['hasMore'] == true;
+        pageNum++;
+        if (rawItems is! List || rawItems.isEmpty) break;
       }
       if (mapped.isEmpty) return;
       mapped.sort((a, b) => a.measuredAt.compareTo(b.measuredAt));
@@ -2044,7 +2111,7 @@ class AppController extends ChangeNotifier {
     });
     _watchSub ??=
         CgmSdk.watch(
-          from: DateTime.now().subtract(const Duration(hours: 6)),
+          from: DateTime.now().subtract(const Duration(hours: 24)),
         ).listen((samples) async {
           if (samples.isEmpty) return;
           _appendHistory(samples);
@@ -2536,6 +2603,8 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _uiNotifyTimer?.cancel();
     _connectionHoldTimer?.cancel();
+    _stopFamilyAlertPolling();
+    _uploadQueueTimer?.cancel();
     unawaited(floatingBridge.detach());
     sessionRevision.dispose();
     telemetryRevision.dispose();

@@ -1,9 +1,7 @@
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:printing/printing.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/device_time.dart';
@@ -143,9 +141,9 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final serial =
         '${sensor?['sensorIdentifier'] ?? device?['serialNumber'] ?? ''}'
             .trim();
-    if (serial.isNotEmpty) return 'Circle CGM · $serial';
+    if (serial.isNotEmpty) return 'Circle CGM | $serial';
     final type = widget.controller.selectedDeviceType.trim();
-    if (type.isNotEmpty) return 'Circle CGM · $type';
+    if (type.isNotEmpty) return 'Circle CGM | $type';
     return 'Circle CGM sensor';
   }
 
@@ -675,54 +673,6 @@ class _ReportsScreenState extends State<ReportsScreen> {
           backgroundColor: AppColors.danger,
           ),
         );
-    } finally {
-      if (mounted) setState(() => _exporting = false);
-    }
-  }
-
-  Future<void> _exportCsv() async {
-    final metrics = _metrics;
-    if (_exporting || metrics == null) return;
-    setState(() => _exporting = true);
-    try {
-      final stamp = DateFormat('yyyyMMdd').format(DateTime.now());
-      final csv = StringBuffer()
-        ..writeln('Patient,${metrics.patientName}')
-        ..writeln('Email,${metrics.patientEmail}')
-        ..writeln('Device,${metrics.deviceName}')
-        ..writeln(
-          'Period,${DateFormat('yyyy-MM-dd').format(metrics.start)} to ${DateFormat('yyyy-MM-dd').format(metrics.end)}',
-        )
-        ..writeln('Total Readings,${metrics.totalReadings}')
-        ..writeln('Mean Glucose,${metrics.avgGlucose}')
-        ..writeln('Time in Range %,${metrics.timeInRange}')
-        ..writeln('Low %,${metrics.lowGlucosePct}')
-        ..writeln('High %,${metrics.highPct}')
-        ..writeln('Very High %,${metrics.veryHighPct}')
-        ..writeln('Variability %,${metrics.variability}')
-        ..writeln('Estimated A1C,${metrics.estimatedA1c}')
-        ..writeln('Highest,${metrics.highestGlucose}')
-        ..writeln('Lowest,${metrics.lowestGlucose}')
-        ..writeln('Std Dev,${metrics.standardDeviation}')
-        ..writeln()
-        ..writeln('Date,Mean,In Range %,Below 80 %,High %,Readings');
-      for (final row in metrics.breakdown) {
-        csv.writeln(
-          '${row.dateLabel},${row.avgGlucose},${row.inRangePct.toStringAsFixed(1)},${row.below70Pct.toStringAsFixed(1)},${row.highPct.toStringAsFixed(1)},${row.readingsCount}',
-        );
-      }
-      await Printing.sharePdf(
-        bytes: Uint8List.fromList(csv.toString().codeUnits),
-        filename: 'Circle_CGM_Report_$stamp.csv',
-      );
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Could not export CSV: $error'),
-          backgroundColor: AppColors.danger,
-        ),
-      );
     } finally {
       if (mounted) setState(() => _exporting = false);
     }
@@ -1509,66 +1459,52 @@ class _ReportsScreenState extends State<ReportsScreen> {
             style: TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
           ),
           const SizedBox(height: 14),
-          for (final type in CircleReportType.values) ...[
+          for (final type in const [
+            CircleReportType.hourlyInterval,
+            CircleReportType.average,
+          ]) ...[
             _reportTypeTile(type),
             const SizedBox(height: 8),
           ],
           const SizedBox(height: 8),
           SizedBox(
-      width: double.infinity,
+            width: double.infinity,
             height: 50,
-      child: ElevatedButton(
+            child: ElevatedButton(
               onPressed: (_exporting || _metrics == null) ? null : _exportPdf,
-        style: ElevatedButton.styleFrom(
+              style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.primary,
-          foregroundColor: AppColors.surface,
-          elevation: 0,
-          shape: RoundedRectangleBorder(borderRadius: AppRadii.r16),
-        ),
-        child: _exporting
-            ? const SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2.2,
-                  color: AppColors.surface,
-                ),
-              )
-            : Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
+                foregroundColor: AppColors.surface,
+                elevation: 0,
+                shape: RoundedRectangleBorder(borderRadius: AppRadii.r16),
+              ),
+              child: _exporting
+                  ? const SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: AppColors.surface,
+                      ),
+                    )
+                  : Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
                         const Icon(Icons.picture_as_pdf_rounded, size: 20),
-                  const SizedBox(width: 8),
+                        const SizedBox(width: 8),
                         Flexible(
                           child: Text(
                             'Download ${_reportType.title}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
+                            style: const TextStyle(
                               fontSize: 14,
-                      fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w800,
                             ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          SizedBox(
-            width: double.infinity,
-            height: 46,
-            child: OutlinedButton(
-              onPressed: (_exporting || _metrics == null) ? null : _exportCsv,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: AppColors.primary,
-                side: const BorderSide(color: AppColors.primaryBorder),
-                shape: RoundedRectangleBorder(borderRadius: AppRadii.r16),
-              ),
-              child: const Text(
-                'Export CSV',
-                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-              ),
             ),
           ),
         ],
@@ -1591,11 +1527,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
             width: selected ? 1.6 : 1,
           ),
         ),
-    child: Row(
-      children: [
+        child: Row(
+          children: [
             Icon(
               switch (type) {
-                CircleReportType.allData => Icons.list_alt_rounded,
                 CircleReportType.hourlyInterval => Icons.schedule_rounded,
                 CircleReportType.average => Icons.insights_rounded,
               },
