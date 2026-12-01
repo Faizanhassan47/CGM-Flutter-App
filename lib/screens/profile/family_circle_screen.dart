@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/app_theme.dart';
+import '../../core/device_time.dart';
 import '../../core/ui_perf.dart';
 import '../../state/app_controller.dart';
 import '../../widgets/app_loading.dart';
@@ -496,22 +497,12 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
                                 final r = readings[readings.length - 1 - idx];
                                 final val =
                                     r['GlucoseValue'] ?? r['glucoseValue'];
-                                final time =
-                                    (r['MeasurementTime'] ??
-                                            r['measurementTime'])
-                                        ?.toString()
-                                        .split('T')
-                                        .last
-                                        .split('.')
-                                        .first ??
-                                    '';
-                                final date =
-                                    (r['MeasurementTime'] ??
-                                            r['measurementTime'])
-                                        ?.toString()
-                                        .split('T')
-                                        .first ??
-                                    '';
+                                final localAt = DeviceTime.parseApi(
+                                  r['MeasurementTime'] ?? r['measurementTime'],
+                                );
+                                final whenLabel = localAt == null
+                                    ? ''
+                                    : DeviceTime.dateTime(localAt);
                                 final numVal = double.tryParse('$val') ?? 0;
                                 final isHigh = numVal > 180;
                                 final isLow = numVal < 70;
@@ -525,7 +516,7 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
                                         MainAxisAlignment.spaceBetween,
                                     children: [
                                       Text(
-                                        '$date  $time',
+                                        whenLabel,
                                         style: const TextStyle(
                                           fontSize: 12,
                                           color: AppTheme.textMuted,
@@ -690,19 +681,60 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
     );
   }
 
-  Widget _buildActiveFamilyView() {
-    final members = widget.controller.familyMembers;
+  String _resolveInviteCode() {
+    var inviteCode = widget.controller.referralCode.trim();
     final f = widget.controller.family;
-    String inviteCode = widget.controller.referralCode.trim();
     if (inviteCode.isEmpty && f != null) {
-      inviteCode = (f['referralCode'] ?? f['ReferralCode'] ?? '')
+      inviteCode = (f['referralCode'] ??
+              f['ReferralCode'] ??
+              f['inviteCode'] ??
+              f['InviteCode'] ??
+              '')
           .toString()
           .trim();
     }
-    if (inviteCode.isEmpty) {
-      inviteCode =
-          'CIRCLE-${widget.controller.userEmail.split('@').first.toUpperCase()}';
+    return inviteCode;
+  }
+
+  Future<void> _copyInviteCode(String inviteCode) async {
+    final code = inviteCode.trim();
+    if (code.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Invite code is not ready yet. Pull to refresh.'),
+          backgroundColor: AppColors.danger,
+        ),
+      );
+      return;
     }
+    try {
+      await Clipboard.setData(ClipboardData(text: code));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Invite code copied: $code'),
+          backgroundColor: AppTheme.primaryPurple,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not copy automatically. Long-press the invite code to copy it.',
+          ),
+          backgroundColor: AppColors.danger,
+        ),
+      );
+    }
+  }
+
+  Widget _buildActiveFamilyView() {
+    final members = widget.controller.familyMembers;
+    final f = widget.controller.family;
+    final inviteCode = _resolveInviteCode();
 
     final currentUserEmail = widget.controller.userEmail.trim().toLowerCase();
     final isUserAdminOrOwner =
@@ -817,8 +849,8 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
                       alignment: Alignment.centerLeft,
-                      child: Text(
-                        inviteCode,
+                      child: SelectableText(
+                        inviteCode.isEmpty ? 'Loading code…' : inviteCode,
                         style: const TextStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.w800,
@@ -830,20 +862,18 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
                   ),
                   const SizedBox(width: 8),
                   ElevatedButton.icon(
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: inviteCode));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            'Invite code "$inviteCode" copied to clipboard!',
-                          ),
-                          backgroundColor: AppTheme.primaryPurple,
-                          duration: const Duration(seconds: 2),
-                        ),
-                      );
-                    },
-                    icon: const Icon(Icons.copy, size: 16),
-                    label: const Text('Copy'),
+                    onPressed: inviteCode.isEmpty
+                        ? () async {
+                            await widget.controller.loadUserProfile();
+                            await widget.controller.loadFamily();
+                            if (mounted) setState(() {});
+                          }
+                        : () => _copyInviteCode(inviteCode),
+                    icon: Icon(
+                      inviteCode.isEmpty ? Icons.refresh : Icons.copy,
+                      size: 16,
+                    ),
+                    label: Text(inviteCode.isEmpty ? 'Refresh' : 'Copy'),
                     style: ElevatedButton.styleFrom(
                       backgroundColor: AppTheme.primaryPurple,
                       foregroundColor: AppColors.surface,
@@ -964,34 +994,44 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
 
               // Enriched Telemetry
               final currentGlucose = m['currentGlucose'];
-              final sensorExpiresAt = m['sensorExpiresAt']?.toString();
-              final batteryPct = m['batteryPercentage'];
-              final batteryMv = m['batteryVoltageMv'];
               final receiveAlerts =
                   m['receiveAlerts'] == true || m['receiveAlerts'] == 1;
+              final sensorStatus =
+                  '${m['sensorStatus'] ?? ''}'.trim().toLowerCase();
+              final startedAt = DeviceTime.parseApi(
+                m['sensorStartedAt'] ?? m['startedAt'],
+              );
+              final expiresAt = DeviceTime.parseApi(m['sensorExpiresAt']);
 
+              // 14-day life from device connection; counts down each calendar day.
               String expiryDisplay = 'No active sensor';
-              if (sensorExpiresAt != null && sensorExpiresAt.isNotEmpty) {
-                try {
-                  final expDate = DateTime.parse(sensorExpiresAt).toLocal();
-                  final diff = expDate.difference(DateTime.now());
-                  if (diff.isNegative) {
+              if (startedAt != null || expiresAt != null) {
+                final now = DateTime.now();
+                int remainingDays;
+                if (startedAt != null) {
+                  final elapsedDays = now.difference(startedAt).inDays;
+                  remainingDays = (14 - elapsedDays).clamp(0, 14);
+                  if (elapsedDays >= 14 || sensorStatus == 'expired') {
                     expiryDisplay = 'Sensor Expired';
-                  } else if (diff.inDays > 0) {
-                    expiryDisplay = 'Sensor: ${diff.inDays}d left';
+                  } else if (remainingDays <= 0) {
+                    expiryDisplay = 'Expires today';
+                  } else if (remainingDays == 1) {
+                    expiryDisplay = '1 day left';
                   } else {
-                    expiryDisplay = 'Sensor: ${diff.inHours}h left';
+                    expiryDisplay = '$remainingDays days left';
                   }
-                } catch (_) {
-                  expiryDisplay = 'Sensor Active';
+                } else {
+                  final daysLeft = expiresAt!.difference(now).inDays.clamp(0, 14);
+                  if (expiresAt.isBefore(now) || sensorStatus == 'expired') {
+                    expiryDisplay = 'Sensor Expired';
+                  } else if (daysLeft <= 0) {
+                    expiryDisplay = 'Expires today';
+                  } else if (daysLeft == 1) {
+                    expiryDisplay = '1 day left';
+                  } else {
+                    expiryDisplay = '$daysLeft days left';
+                  }
                 }
-              }
-
-              String batteryDisplay = '--';
-              if (batteryPct != null) {
-                batteryDisplay = '${batteryPct.toString()}%';
-              } else if (batteryMv != null) {
-                batteryDisplay = '${batteryMv}mV';
               }
 
               return Container(
@@ -1189,53 +1229,6 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
                                           fontWeight: FontWeight.w700,
                                           color: AppTheme.darkPurple,
                                         ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-
-                        // Battery
-                        Expanded(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppPalette.hexFFF3F7FF,
-                              borderRadius: AppRadii.r12,
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'Sensor Battery',
-                                  style: TextStyle(
-                                    fontSize: 9.5,
-                                    color: AppTheme.textMuted,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Row(
-                                  children: [
-                                    const Icon(
-                                      Icons.battery_charging_full_rounded,
-                                      size: 14,
-                                      color: AppPalette.hexFF0077B6,
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      batteryDisplay,
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                        color: AppTheme.darkPurple,
                                       ),
                                     ),
                                   ],

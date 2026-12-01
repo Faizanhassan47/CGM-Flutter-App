@@ -141,7 +141,6 @@ class _SignupScreenState extends State<SignupScreen> {
         idToken: idToken,
         fullName: account.displayName,
         email: account.email,
-        photoUrl: account.photoUrl,
       );
       if (mounted && widget.controller.authenticated) {
         Navigator.of(context).popUntil((route) => route.isFirst);

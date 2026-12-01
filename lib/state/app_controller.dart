@@ -570,6 +570,15 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// Google Sign-In photos are not user-uploaded Circle avatars.
+  bool _isExternalGooglePhoto(String url) {
+    final lower = url.toLowerCase();
+    return lower.contains('googleusercontent.com') ||
+        lower.contains('ggpht.com') ||
+        lower.startsWith('https://lh3.') ||
+        lower.startsWith('http://lh3.');
+  }
+
   Future<void> loadUserProfile() async {
     try {
       final data = await api.getProfile();
@@ -581,14 +590,21 @@ class AppController extends ChangeNotifier {
         phoneNumber = data['phoneNumber']?.toString() ?? phoneNumber;
         dateOfBirth = data['dateOfBirth']?.toString() ?? dateOfBirth;
         gender = data['gender']?.toString() ?? gender;
+        final pic = data['profilePictureUrl']?.toString().trim();
+        // Trust API: null/empty means no uploaded picture (don't keep stale Google/cache).
         profilePictureUrl =
-            data['profilePictureUrl']?.toString() ?? profilePictureUrl;
+            (pic != null && pic.isNotEmpty && !_isExternalGooglePhoto(pic))
+                ? pic
+                : null;
         authProvider = data['authProvider']?.toString() ?? authProvider;
         hasPassword = data['hasPassword'] == true;
         preferredGlucoseUnit =
             data['preferredGlucoseUnit']?.toString() ?? preferredGlucoseUnit;
         language = data['language']?.toString() ?? language;
-        referralCode = data['referralCode']?.toString() ?? referralCode;
+        final nextReferral = data['referralCode']?.toString().trim();
+        if (nextReferral != null && nextReferral.isNotEmpty) {
+          referralCode = nextReferral;
+        }
         emailVerified = data['emailVerified'] == true || emailVerified;
         final wasComplete = profileCompleted;
         profileCompleted = data['profileCompleted'] == true;
@@ -1031,9 +1047,8 @@ class AppController extends ChangeNotifier {
       if (email != null && email.isNotEmpty) {
         userEmail = email;
       }
-      if (photoUrl != null && photoUrl.isNotEmpty) {
-        profilePictureUrl = photoUrl;
-      }
+      // Google-created accounts: never show Google photo; only in-app uploads.
+      profilePictureUrl = null;
       final userMap = res['user'];
       var isNewSocialUser = false;
       if (userMap is Map) {
@@ -1188,6 +1203,7 @@ class AppController extends ChangeNotifier {
       pendingEmailVerification = null;
       emailVerified = false;
       profileCompleted = false;
+      profilePictureUrl = null;
       wear = null;
       history = [];
       latest = null;

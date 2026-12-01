@@ -81,7 +81,6 @@ class _LoginScreenState extends State<LoginScreen> {
         idToken: idToken,
         fullName: account.displayName,
         email: account.email,
-        photoUrl: account.photoUrl,
       );
     } on ApiException catch (e) {
       setState(() {
