@@ -10,14 +10,22 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/app_config.dart';
 import '../core/device_time.dart';
+import '../features/floating_widget/services/floating_widget_service.dart';
+import '../features/floating_widget/services/overlay_data_bridge.dart';
 import '../services/api_service.dart';
+import '../services/google_auth_service.dart';
 import '../services/notification_service.dart';
 import '../services/wellness_offline_store.dart';
 import '../services/wellness_reminder_log.dart';
 
 class AppController extends ChangeNotifier {
-  AppController(this.api);
+  AppController(this.api) {
+    floatingBridge = OverlayDataBridge(this);
+    floatingWidget = FloatingWidgetService(floatingBridge);
+  }
   final ApiService api;
+  late final OverlayDataBridge floatingBridge;
+  late final FloatingWidgetService floatingWidget;
 
   /// Bumped only for auth / splash / profile-gate changes.
   /// CircleApp listens here so glucose ticks do not rebuild MainShell.
@@ -44,7 +52,17 @@ class AppController extends ChangeNotifier {
   bool sdkReady = false;
   String? error;
   String sdkVersion = '';
+  /// UI-facing link state (holds through brief SDK restart flaps).
   CgmConnectionState connection = CgmConnectionState.disconnected;
+
+  /// Latest SDK link state (may flap during backfill / collection restart).
+  CgmConnectionState _sdkConnection = CgmConnectionState.disconnected;
+  Timer? _connectionHoldTimer;
+
+  /// Keep Home/Profile showing Connected while the SDK briefly tears down BLE
+  /// for reconnect/backfill (typical flaps are under a few seconds).
+  static const _connectionHold = Duration(seconds: 15);
+
   DeviceStatus? deviceStatus;
   WearInfo? wear;
   GlucoseSample? latest;
@@ -152,11 +170,14 @@ class AppController extends ChangeNotifier {
   /// After auth: clear stale local pairing, then restore this account's device.
   Future<void> _syncDeviceStateAfterAuth({required bool forceSetup}) async {
     await _clearLocalDeviceState();
+    // Restore wall-clock warmup before/after API so logout never resets the timer.
+    await _restoreWarmupDeadline();
     if (forceSetup) {
       await _clearDeviceSetupSkipped();
       return;
     }
     await loadActiveDeviceAndSensor();
+    await _restoreWarmupDeadline();
     wear = await CgmSdk.currentWear();
     if (activeDevice != null || _binding != null || wear != null) {
       await _clearDeviceSetupSkipped();
@@ -182,8 +203,8 @@ class AppController extends ChangeNotifier {
   Map<String, dynamic>? activeDevice;
   Map<String, dynamic>? activeSensor;
 
-  /// True only while backend says this sensor session is still in warmup
-  /// (new hardware serial). Reconnects to a known serial stay false.
+  /// True while the absolute wall-clock warmup deadline is still in the future.
+  /// Survives app kill / logout / login — never pauses with the UI.
   bool get isSensorWarming {
     final end = sensorWarmupEndAt;
     return end != null && DateTime.now().isBefore(end);
@@ -192,25 +213,25 @@ class AppController extends ChangeNotifier {
   /// Cached absolute warmup deadline so closing the app never pauses the clock.
   DateTime? _cachedWarmupEndsAt;
   String? _cachedWarmupSerial;
+  String? _cachedWarmupAccount;
 
-  /// Warmup end from DB (`activatedAt` / `warmupEndsAt`), not SDK reconnect time.
-  /// Uses wall-clock time — remaining = endAt - DateTime.now() even after kill.
+  static const _warmupEndsKey = 'sensor_warmup_ends_at';
+  static const _warmupSerialKey = 'sensor_warmup_serial';
+  static const _warmupAccountKey = 'sensor_warmup_account';
+  static const _warmupReadyNotifiedKey = 'sensor_warmup_ready_notified';
+
+  String get _warmupAccountId => userEmail.trim().toLowerCase();
+
+  /// Warmup end from DB / prefs (`activatedAt` / `warmupEndsAt`).
+  /// Remaining = endAt − DateTime.now() even after kill or logout.
   DateTime? get sensorWarmupEndAt {
     final s = activeSensor;
     DateTime? local;
     if (s != null) {
       final raw = s['warmupEndsAt'] ?? s['activatedAt'];
       local = DateTime.tryParse('$raw')?.toLocal();
-      final flagged = s['inWarmup'] == true ||
-          '${s['status'] ?? ''}'.toLowerCase() == 'warmup';
-      if (local != null) {
-        if (!flagged && !DateTime.now().isBefore(local)) {
-          local = null;
-        } else if (!DateTime.now().isBefore(local)) {
-          local = null;
-        }
-      }
     }
+    // Prefer absolute cached deadline so logout / brief API gaps don't reset UI.
     local ??= _cachedWarmupEndsAt;
     if (local == null) return null;
     if (!DateTime.now().isBefore(local)) {
@@ -220,14 +241,45 @@ class AppController extends ChangeNotifier {
     return local;
   }
 
-  Future<void> _persistWarmupDeadline(Map<String, dynamic>? sensor) async {
+  Future<void> _clearWarmupPrefs(
+    SharedPreferences prefs, {
+    bool cancelNotification = true,
+  }) async {
+    _cachedWarmupEndsAt = null;
+    _cachedWarmupSerial = null;
+    _cachedWarmupAccount = null;
+    await prefs.remove(_warmupEndsKey);
+    await prefs.remove(_warmupSerialKey);
+    await prefs.remove(_warmupAccountKey);
+    if (cancelNotification) {
+      unawaited(NotificationService.instance.cancelSensorReadyNotification());
+    }
+  }
+
+  Future<void> _persistWarmupDeadline(
+    Map<String, dynamic>? sensor, {
+    bool forceClear = false,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
     if (sensor == null) {
-      _cachedWarmupEndsAt = null;
-      _cachedWarmupSerial = null;
-      await prefs.remove('sensor_warmup_ends_at');
-      await prefs.remove('sensor_warmup_serial');
-      unawaited(NotificationService.instance.cancelSensorReadyNotification());
+      if (!forceClear) {
+        // Do not wipe a still-running wall-clock timer (e.g. transient API miss
+        // after logout/login). Only clear once the deadline has passed.
+        final existing = DateTime.tryParse(
+          prefs.getString(_warmupEndsKey) ?? '',
+        )?.toLocal();
+        if (existing != null && DateTime.now().isBefore(existing)) {
+          _cachedWarmupEndsAt = existing;
+          _cachedWarmupSerial = prefs.getString(_warmupSerialKey);
+          _cachedWarmupAccount = prefs.getString(_warmupAccountKey);
+          return;
+        }
+      }
+      final hadWarmup = prefs.getString(_warmupEndsKey) != null;
+      await _clearWarmupPrefs(prefs, cancelNotification: !hadWarmup || forceClear);
+      if (hadWarmup && !forceClear) {
+        await _notifySensorReadyIfNeeded(prefs);
+      }
       return;
     }
     final serial = '${sensor['sensorIdentifier'] ?? ''}'.trim();
@@ -235,57 +287,71 @@ class AppController extends ChangeNotifier {
     final end = DateTime.tryParse('$raw')?.toLocal();
     final inWarmup = sensor['inWarmup'] == true ||
         '${sensor['status'] ?? ''}'.toLowerCase() == 'warmup';
-    if (end == null || !inWarmup || !DateTime.now().isBefore(end)) {
-      final hadWarmup = prefs.getString('sensor_warmup_ends_at') != null;
-      _cachedWarmupEndsAt = null;
-      _cachedWarmupSerial = null;
-      await prefs.remove('sensor_warmup_ends_at');
-      await prefs.remove('sensor_warmup_serial');
+    if (end == null || !DateTime.now().isBefore(end)) {
+      final hadWarmup = prefs.getString(_warmupEndsKey) != null;
+      await _clearWarmupPrefs(prefs, cancelNotification: !hadWarmup);
       if (hadWarmup) {
-        // Warmup just finished while app was open / resumed.
         await _notifySensorReadyIfNeeded(prefs);
-      } else {
-        unawaited(NotificationService.instance.cancelSensorReadyNotification());
       }
       return;
     }
+    // Backend may briefly stop flagging warmup; keep timer while end is future.
+    if (!inWarmup &&
+        _cachedWarmupEndsAt == null &&
+        prefs.getString(_warmupEndsKey) == null) {
+      return;
+    }
+    final endIso = end.toUtc().toIso8601String();
+    final prevIso = prefs.getString(_warmupEndsKey);
     _cachedWarmupEndsAt = end;
     _cachedWarmupSerial = serial.isEmpty ? null : serial;
-    await prefs.setString('sensor_warmup_ends_at', end.toUtc().toIso8601String());
+    _cachedWarmupAccount =
+        _warmupAccountId.isEmpty ? null : _warmupAccountId;
+    await prefs.setString(_warmupEndsKey, endIso);
     if (serial.isNotEmpty) {
-      await prefs.setString('sensor_warmup_serial', serial);
+      await prefs.setString(_warmupSerialKey, serial);
     }
-    await prefs.remove('sensor_warmup_ready_notified');
+    if (_warmupAccountId.isNotEmpty) {
+      await prefs.setString(_warmupAccountKey, _warmupAccountId);
+    }
+    if (prevIso != endIso) {
+      await prefs.remove(_warmupReadyNotifiedKey);
+    }
     unawaited(
       NotificationService.instance.scheduleSensorReadyNotification(end),
     );
   }
 
   Future<void> _notifySensorReadyIfNeeded(SharedPreferences prefs) async {
-    if (prefs.getBool('sensor_warmup_ready_notified') == true) return;
-    await prefs.setBool('sensor_warmup_ready_notified', true);
+    if (prefs.getBool(_warmupReadyNotifiedKey) == true) return;
+    await prefs.setBool(_warmupReadyNotifiedKey, true);
     await NotificationService.instance.showSensorReadyNotification();
   }
 
   Future<void> _restoreWarmupDeadline() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('sensor_warmup_ends_at');
+    final raw = prefs.getString(_warmupEndsKey);
     final end = DateTime.tryParse(raw ?? '')?.toLocal();
+    final account = prefs.getString(_warmupAccountKey) ?? '';
+    // After login, only restore this account's timer (or legacy unscoped rows).
+    if (_warmupAccountId.isNotEmpty &&
+        account.isNotEmpty &&
+        account != _warmupAccountId) {
+      return;
+    }
     if (end == null) {
       _cachedWarmupEndsAt = null;
       _cachedWarmupSerial = null;
       return;
     }
     if (!DateTime.now().isBefore(end)) {
-      _cachedWarmupEndsAt = null;
-      _cachedWarmupSerial = null;
-      await prefs.remove('sensor_warmup_ends_at');
-      await prefs.remove('sensor_warmup_serial');
+      await _clearWarmupPrefs(prefs, cancelNotification: false);
       await _notifySensorReadyIfNeeded(prefs);
       return;
     }
     _cachedWarmupEndsAt = end;
-    _cachedWarmupSerial = prefs.getString('sensor_warmup_serial');
+    _cachedWarmupSerial = prefs.getString(_warmupSerialKey);
+    _cachedWarmupAccount = account.isEmpty ? null : account;
     unawaited(
       NotificationService.instance.scheduleSensorReadyNotification(end),
     );
@@ -429,6 +495,20 @@ class AppController extends ChangeNotifier {
     unawaited(_restoreWellnessReminders());
     // Push any offline queue as soon as the network is reachable.
     unawaited(flushPendingUploads());
+    unawaited(_initFloatingWidget());
+  }
+
+  Future<void> _initFloatingWidget() async {
+    try {
+      await floatingBridge.attach();
+      if (authenticated) {
+        // New users get the bubble on by default + overlay permission prompt
+        // (same timing as notification permission on first open).
+        await floatingWidget.bootstrapOnAppOpen();
+      }
+    } catch (e) {
+      debugPrint('[FloatingWidget] init failed: $e');
+    }
   }
 
   /// Public entry for app-resume / network-restore sync.
@@ -590,6 +670,7 @@ class AppController extends ChangeNotifier {
     await flushPendingUploads();
     await checkWarmupFinished();
     if (!authenticated) return;
+    unawaited(floatingWidget.syncIfEnabled());
     unawaited(_flushWellnessOfflineQueue());
     await loadActiveDeviceAndSensor();
     // Refresh alerts so due hydration reminders appear in Notifications.
@@ -628,13 +709,10 @@ class AppController extends ChangeNotifier {
   /// Call when countdown hits zero or app resumes after the deadline.
   Future<void> checkWarmupFinished() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('sensor_warmup_ends_at');
+    final raw = prefs.getString(_warmupEndsKey);
     final end = DateTime.tryParse(raw ?? '')?.toLocal() ?? _cachedWarmupEndsAt;
     if (end == null || DateTime.now().isBefore(end)) return;
-    _cachedWarmupEndsAt = null;
-    _cachedWarmupSerial = null;
-    await prefs.remove('sensor_warmup_ends_at');
-    await prefs.remove('sensor_warmup_serial');
+    await _clearWarmupPrefs(prefs, cancelNotification: false);
     await _notifySensorReadyIfNeeded(prefs);
     _bumpTelemetry();
     if (authenticated) {
@@ -1099,6 +1177,13 @@ class AppController extends ChangeNotifier {
   Future<void> logout() async {
     await _run(() async {
       await api.logout();
+      // Drop cached Google session so the next Google button shows account picker.
+      try {
+        await GoogleAuthService.signOut();
+      } catch (_) {}
+      try {
+        await floatingWidget.teardownForLogout();
+      } catch (_) {}
       authenticated = false;
       pendingEmailVerification = null;
       emailVerified = false;
@@ -1108,6 +1193,8 @@ class AppController extends ChangeNotifier {
       latest = null;
       _clearHomeDisplayed();
       deviceStatus = null;
+      // Keep warmup prefs + scheduled "app is ready" notification so the
+      // 2h wall-clock timer continues across logout / login.
       activeSensor = null;
       activeDevice = null;
       _binding = null;
@@ -1507,7 +1594,7 @@ class AppController extends ChangeNotifier {
       activeSensor = null;
       activeDevice = null;
       history = [];
-      await _persistWarmupDeadline(null);
+      await _persistWarmupDeadline(null, forceClear: true);
       _bumpSession();
       _bumpTelemetry();
     });
@@ -1574,7 +1661,7 @@ class AppController extends ChangeNotifier {
         unawaited(_upload([instant], fromLive: true));
       }
 
-      if (connection == CgmConnectionState.connected) {
+      if (_sdkConnection == CgmConnectionState.connected) {
         try {
           final info = await CgmSdk.deviceInfo();
           final prev = deviceStatus;
@@ -1601,7 +1688,7 @@ class AppController extends ChangeNotifier {
           latest = sample;
           lastLiveAt = DateTime.now();
           _maybeUpdateHomeDisplay(sample!, force: true);
-        } else if (connection != CgmConnectionState.connected) {
+        } else if (_sdkConnection != CgmConnectionState.connected) {
           error = 'Sensor is not connected. Keep the phone close and try again.';
         } else {
           error =
@@ -1841,30 +1928,84 @@ class AppController extends ChangeNotifier {
         lastLiveAt?.toLocal();
   }
 
-  void _attachSdkStreams() {
-    _connectionSub ??= CgmSdk.connectionState.listen((value) {
-      final previous = connection;
+  void _applySdkConnection(CgmConnectionState value) {
+    final previousSdk = _sdkConnection;
+    _sdkConnection = value;
+
+    if (value == CgmConnectionState.connected) {
+      _connectionHoldTimer?.cancel();
+      _connectionHoldTimer = null;
+      final wasUiConnected = connection == CgmConnectionState.connected;
       connection = value;
-      _bumpTelemetry();
-      if (value == CgmConnectionState.connected) {
+      if (!wasUiConnected) _bumpTelemetry();
+      if (previousSdk != CgmConnectionState.connected) {
         unawaited(flushPendingUploads());
       }
-      // Only real link loss — ignore brief "connecting" flips from reload/reconnect.
-      final lostLink = value == CgmConnectionState.disconnected ||
-          value == CgmConnectionState.reconnecting;
-      if (sensorAlerts &&
-          !_suppressDisconnectNotify &&
-          previous == CgmConnectionState.connected &&
-          lostLink) {
-        unawaited(
-          NotificationService.instance.showLocalAlert(
-            title: 'Sensor disconnected',
-            body: 'Circle lost the CGM connection. Open the app to reconnect.',
-            payload: 'sensor:disconnected',
-          ),
-        );
+      return;
+    }
+
+    // No bound sensor / scanning: reflect immediately (not a flap).
+    final hasBoundSensor =
+        wear != null || _binding != null || activeDevice != null;
+    if (value == CgmConnectionState.scanning || !hasBoundSensor) {
+      _connectionHoldTimer?.cancel();
+      _connectionHoldTimer = null;
+      if (connection != value) {
+        connection = value;
+        _bumpTelemetry();
       }
-    });
+      return;
+    }
+
+    // SDK often disconnects briefly for backfill / collection restart.
+    // Hold the Connected UI so Home does not flicker Offline ↔ Live.
+    // Start the grace clock once; do not extend it on every flap.
+    if (connection == CgmConnectionState.connected &&
+        (value == CgmConnectionState.reconnecting ||
+            value == CgmConnectionState.disconnected ||
+            value == CgmConnectionState.connecting)) {
+      _connectionHoldTimer ??= Timer(_connectionHold, () {
+        _connectionHoldTimer = null;
+        if (_sdkConnection == CgmConnectionState.connected) return;
+        final prevUi = connection;
+        connection = _sdkConnection;
+        _bumpTelemetry();
+        _maybeNotifySensorDisconnect(prevUi, connection);
+      });
+      return;
+    }
+
+    if (connection != value) {
+      final prevUi = connection;
+      connection = value;
+      _bumpTelemetry();
+      _maybeNotifySensorDisconnect(prevUi, value);
+    }
+  }
+
+  void _maybeNotifySensorDisconnect(
+    CgmConnectionState previousUi,
+    CgmConnectionState next,
+  ) {
+    final lostLink = next == CgmConnectionState.disconnected ||
+        next == CgmConnectionState.reconnecting;
+    if (!sensorAlerts ||
+        _suppressDisconnectNotify ||
+        previousUi != CgmConnectionState.connected ||
+        !lostLink) {
+      return;
+    }
+    unawaited(
+      NotificationService.instance.showLocalAlert(
+        title: 'Sensor disconnected',
+        body: 'Circle lost the CGM connection. Open the app to reconnect.',
+        payload: 'sensor:disconnected',
+      ),
+    );
+  }
+
+  void _attachSdkStreams() {
+    _connectionSub ??= CgmSdk.connectionState.listen(_applySdkConnection);
     _statusSub ??= CgmSdk.deviceStatus.listen((value) {
       deviceStatus = value;
       _notifyUiThrottled();
@@ -1912,7 +2053,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> _maybeLocalGlucoseAlert(GlucoseSample sample) async {
     if (!criticalAlerts) return;
-    // Abnormal frames only — still alert during warmup so high/low show instantly.
+    // No glucose reading alerts while the 2-hour warmup timer is active.
+    if (isSensorWarming) return;
     if (sample.value == null || sample.abnormal) return;
     final mgdl = displayMgDl(sample);
     if (mgdl == null) return;
@@ -2347,7 +2489,13 @@ class AppController extends ChangeNotifier {
     try {
       await action();
     } catch (e) {
-      error = '$e';
+      if (e is ApiException) {
+        error = e.statusCode == 503 || e.isQueueBusy
+            ? 'Server is waking up. Try again in a moment.'
+            : e.message;
+      } else {
+        error = '$e';
+      }
       rethrow;
     } finally {
       loading = false;
@@ -2371,6 +2519,8 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _uiNotifyTimer?.cancel();
+    _connectionHoldTimer?.cancel();
+    unawaited(floatingBridge.detach());
     sessionRevision.dispose();
     telemetryRevision.dispose();
     busyRevision.dispose();

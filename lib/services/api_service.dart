@@ -207,24 +207,26 @@ class ApiService {
 
   /// Public auth posts retry briefly on 503 — Hostinger wake + ApiQueue busy.
   Future<dynamic> _publicPost(String path, Object body) async {
-    const maxAttempts = 4;
+    const maxAttempts = 6;
     for (var attempt = 1; attempt <= maxAttempts; attempt++) {
       final response = await _client.post(
         _uri(path),
         headers: const {'Content-Type': 'application/json'},
         body: jsonEncode(body),
       );
-      if ((response.statusCode != 503 && response.statusCode != 429) ||
-          attempt == maxAttempts) {
+      final retryable = response.statusCode == 503 || response.statusCode == 429;
+      if (!retryable || attempt == maxAttempts) {
         return _handle(response);
       }
-      final decoded = _decode(response);
+      // Cold-start 503 is plain text ("Starting") — do not let JSON decode
+      // abort the retry loop.
+      final decoded = _tryDecode(response);
       final err = ApiException(
-        _message(decoded, 'Server is busy.'),
+        _message(decoded, 'Server is waking up. Try again in a moment.'),
         statusCode: response.statusCode,
         data: decoded is Map ? _map(decoded) : null,
       );
-      final waitMs = err.retryAfterMs ?? (700 * attempt);
+      final waitMs = err.retryAfterMs ?? (900 * attempt);
       debugPrint(
         '[API] ${response.statusCode} on $path lane=${err.queueLane ?? '?'} '
         '(attempt $attempt/$maxAttempts) — retry in ${waitMs}ms',
@@ -1249,10 +1251,32 @@ class ApiService {
     try {
       return jsonDecode(response.body);
     } catch (_) {
+      // Nest bootstrap returns plain text "Starting" / "Startup failed: …"
+      // before the JSON API is ready — surface that instead of a decode error.
+      final plain = response.body.trim();
+      if (response.statusCode == 503 && plain.isNotEmpty) {
+        final waking = plain.toLowerCase().contains('starting');
+        throw ApiException(
+          waking
+              ? 'Server is waking up. Try again in a moment.'
+              : plain,
+          statusCode: response.statusCode,
+        );
+      }
       throw ApiException(
         'Server returned invalid JSON.',
         statusCode: response.statusCode,
       );
+    }
+  }
+
+  /// Best-effort decode for retry decisions (never throws).
+  dynamic _tryDecode(http.Response response) {
+    if (response.body.trim().isEmpty) return <String, dynamic>{};
+    try {
+      return jsonDecode(response.body);
+    } catch (_) {
+      return <String, dynamic>{'message': response.body.trim()};
     }
   }
 

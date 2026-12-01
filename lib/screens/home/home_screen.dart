@@ -48,8 +48,8 @@ class HomeScreen extends StatelessWidget {
         builder: (context, _, __) {
           final isConnected =
               controller.connection == CgmConnectionState.connected;
-          // final heating = controller.isSensorWarming;
-          // final warmupEnd = controller.sensorWarmupEndAt;
+          final heating = controller.isSensorWarming;
+          final warmupEnd = controller.sensorWarmupEndAt;
           // Home live card: 5‑min cadence (or reload). Falls back to history.
           GlucoseSample? sample = controller.homeDisplayedLatest;
           if (sample?.value == null) {
@@ -73,44 +73,46 @@ class HomeScreen extends StatelessWidget {
           final isUrgentLow = mg != null && mg < 55;
           final inTarget = mg != null && mg >= lowT && mg <= highT;
           // Live reading only while BLE is connected — never show cached as live.
-          final showReading = isConnected && mg != null;
+          final showReading = isConnected && mg != null && !heating;
 
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _graceBanner(),
-              // 2-hour warmup countdown hidden for now (new-device connect timer).
-              // if (heating && warmupEnd != null) ...[
-              //   _WarmupCountdown(
-              //     endAt: warmupEnd,
-              //     onFinished: () => unawaited(controller.checkWarmupFinished()),
-              //   ),
-              //   const SizedBox(height: 14),
-              // ],
-              _readingCard(
-                context,
-                mg: showReading ? mg : null,
-                isConnected: isConnected,
-                inTarget: inTarget,
-                isUrgentLow: isUrgentLow,
-                isHigh: showReading && mg > highT,
-                scannedAt: showReading
-                    ? (controller.lastReadingDisplayAt ??
-                        sample?.measuredAt.toLocal())
-                    : null,
-              ),
-              const SizedBox(height: 14),
-              _todayChart(
-                context,
-                lowT,
-                highT,
-                isConnected,
-                isMmol,
-                // warming: heating && !showReading,
-                warming: false,
-              ),
-              const SizedBox(height: 14),
-              _statGrid(isConnected, lowT, highT),
+              if (heating && warmupEnd != null) ...[
+                _WarmupCountdown(
+                  endAt: warmupEnd,
+                  onFinished: () =>
+                      unawaited(controller.checkWarmupFinished()),
+                ),
+                const SizedBox(height: 14),
+              ],
+              // Hide live glucose UI while the 2-hour warmup timer is active.
+              if (!heating) ...[
+                _readingCard(
+                  context,
+                  mg: showReading ? mg : null,
+                  isConnected: isConnected,
+                  inTarget: inTarget,
+                  isUrgentLow: isUrgentLow,
+                  isHigh: showReading && mg > highT,
+                  scannedAt: showReading
+                      ? (controller.lastReadingDisplayAt ??
+                          sample?.measuredAt.toLocal())
+                      : null,
+                ),
+                const SizedBox(height: 14),
+                _todayChart(
+                  context,
+                  lowT,
+                  highT,
+                  isConnected,
+                  isMmol,
+                  warming: false,
+                ),
+                const SizedBox(height: 14),
+                _statGrid(isConnected, lowT, highT),
+              ],
             ],
           );
         },
@@ -312,23 +314,22 @@ class HomeScreen extends StatelessWidget {
         }
       }
     }
-    // 2-hour warmup timer UI commented out on Home.
-    // final warming = controller.isSensorWarming;
-    // final warmupEnd = controller.sensorWarmupEndAt;
-    // final warmupLeft = (warming && warmupEnd != null)
-    //     ? warmupEnd.difference(DateTime.now()).inMinutes.clamp(1, 999)
-    //     : 0;
-    // final warmupLabel = () {
-    //   if (!warming) return '';
-    //   final h = warmupLeft ~/ 60;
-    //   final m = warmupLeft % 60;
-    //   if (h > 0) return 'Device is warming up · ${h}h ${m}m left';
-    //   return 'Device is warming up · $warmupLeft min left';
-    // }();
+    final warming = controller.isSensorWarming;
+    final warmupEnd = controller.sensorWarmupEndAt;
+    final warmupLeft = (warming && warmupEnd != null)
+        ? warmupEnd.difference(DateTime.now()).inMinutes.clamp(1, 999)
+        : 0;
+    final warmupLabel = () {
+      if (!warming) return '';
+      final h = warmupLeft ~/ 60;
+      final m = warmupLeft % 60;
+      if (h > 0) return 'Device is warming up · ${h}h ${m}m left';
+      return 'Device is warming up · $warmupLeft min left';
+    }();
     final label = !isConnected
         ? 'No sensor'
-        // : warming
-        // ? 'Device is warming up'
+        : warming
+        ? 'Device is warming up'
         : mg == null
         ? 'Waiting'
         : isUrgentLow
@@ -338,11 +339,9 @@ class HomeScreen extends StatelessWidget {
         : inTarget
         ? 'In range'
         : 'Below range';
-    final chipColor =
-        // warming
-        // ? AppColors.primary
-        // :
-        isUrgentLow || isHigh || (mg != null && !inTarget)
+    final chipColor = warming
+        ? AppColors.primary
+        : isUrgentLow || isHigh || (mg != null && !inTarget)
         ? AppColors.danger
         : AppColors.success;
     final refreshing = controller.refreshingLive;
@@ -351,11 +350,10 @@ class HomeScreen extends StatelessWidget {
       children: [
         Row(
           children: [
-            const Expanded(
+            Expanded(
               child: Text(
-                // warming ? 'Sensor warmup' :
-                'Your glucose',
-                style: TextStyle(
+                warming ? 'Sensor warmup' : 'Your glucose',
+                style: const TextStyle(
                   fontSize: 28,
                   fontWeight: FontWeight.w800,
                   color: AppColors.textPrimary,
@@ -398,13 +396,12 @@ class HomeScreen extends StatelessWidget {
                 )
               : null,
           child: Text(
-            !isConnected
-                // && !warming
+            !isConnected && !warming
                 ? (lastSample == null
                       ? 'Device is not connected'
                       : 'Device is not connected · last reading ${DateFormat.jm().format(lastSample.measuredAt)}')
-                // : warming
-                // ? warmupLabel
+                : warming
+                ? warmupLabel
                 : scannedAt == null
                 ? 'No reading yet'
                 : 'Last reading at ${DateFormat.jm().format(scannedAt.toLocal())}',
@@ -412,17 +409,16 @@ class HomeScreen extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 13,
-              color: !isConnected
-                  // && !warming
+              color: !isConnected && !warming
                   ? AppColors.danger
-                  // : warming
-                  // ? AppColors.primary
+                  : warming
+                  ? AppColors.primary
                   : AppColors.textSecondary,
               fontWeight: FontWeight.w700,
             ),
           ),
         ),
-        if (mg != null) ...[
+        if (mg != null && !warming) ...[
           const SizedBox(height: 6),
           Text(
             !isConnected ? 'Last reading' : label,
@@ -519,15 +515,14 @@ class HomeScreen extends StatelessWidget {
       final days = wear.expiresAt.difference(DateTime.now()).inDays;
       life = days > 0 ? '${days}d' : '0d';
       lifeNote = 'until expiry';
-      // 2-hour warmup timer status commented out.
-      // if (isConnected && controller.isSensorWarming) {
-      //   final end = controller.sensorWarmupEndAt ?? DateTime.now();
-      //   final mins = end.difference(DateTime.now()).inMinutes.clamp(1, 999);
-      //   final h = mins ~/ 60;
-      //   final m = mins % 60;
-      //   status = 'Heating up';
-      //   statusNote = h > 0 ? '${h}h ${m}m left' : '$mins min left';
-      // }
+      if (isConnected && controller.isSensorWarming) {
+        final end = controller.sensorWarmupEndAt ?? DateTime.now();
+        final mins = end.difference(DateTime.now()).inMinutes.clamp(1, 999);
+        final h = mins ~/ 60;
+        final m = mins % 60;
+        status = 'Heating up';
+        statusNote = h > 0 ? '${h}h ${m}m left' : '$mins min left';
+      }
     }
     return GridView.count(
       crossAxisCount: 2,
@@ -1238,19 +1233,18 @@ class HomeScreen extends StatelessWidget {
             String lifeText = '14 days left';
             if (wear != null) {
               final now = DateTime.now();
-              // 2-hour warmup heating text commented out.
-              // if (controller.isSensorWarming) {
-              //   final end = controller.sensorWarmupEndAt ?? now;
-              //   final mins = end.difference(now).inMinutes.clamp(0, 999);
-              //   final h = mins ~/ 60;
-              //   final m = mins % 60;
-              //   lifeText = h > 0 ? 'Heating: ${h}h ${m}m' : 'Heating: ${mins}m';
-              // } else {
-              final daysLeft = wear.expiresAt.difference(now).inDays;
-              lifeText = daysLeft > 0
-                  ? '$daysLeft days left'
-                  : 'Expires today';
-              // }
+              if (controller.isSensorWarming) {
+                final end = controller.sensorWarmupEndAt ?? now;
+                final mins = end.difference(now).inMinutes.clamp(0, 999);
+                final h = mins ~/ 60;
+                final m = mins % 60;
+                lifeText = h > 0 ? 'Heating: ${h}h ${m}m' : 'Heating: ${mins}m';
+              } else {
+                final daysLeft = wear.expiresAt.difference(now).inDays;
+                lifeText = daysLeft > 0
+                    ? '$daysLeft days left'
+                    : 'Expires today';
+              }
             }
             return Row(
               children: [
@@ -1857,10 +1851,20 @@ class _WarmupCountdownState extends State<_WarmupCountdown>
   }
 
   @override
+  void didUpdateWidget(covariant _WarmupCountdown oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Absolute endAt — never reset progress if the widget rebuilds after resume.
+    if (oldWidget.endAt != widget.endAt) {
+      _finishedNotified = false;
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       if (mounted) setState(() {});
       _startTicker();
+      _maybeFinish();
     }
   }
 
@@ -2523,17 +2527,43 @@ class _HomeChartState extends State<_HomeChart>
     ),
   ];
 
-  /// Graph tabs always list 10m / 30m / 1h / 6h; longer ranges unlock with sensor age.
-  List<_ChartTab> get _graphTabs =>
-      widget.connected ? _allGraphTabs : const [];
+  /// Graph tabs stay available after disconnect/restart so prior readings can
+  /// still be reviewed from local DB / server history.
+  List<_ChartTab> get _graphTabs => _allGraphTabs;
 
   bool _graphTabUnlocked(_ChartTab tab) {
     if (tab.id == 1) return true; // 10m always available in graph mode
+    // Disconnected / restarted: unlock from stored history age, not live sensor.
+    if (!widget.connected || widget.sensorActiveSince == null) {
+      final age = _historyCoverageAge;
+      if (tab.id == 2) return age >= const Duration(minutes: 30);
+      if (tab.id == 3) return age >= const Duration(hours: 1);
+      if (tab.id == 4) return age >= const Duration(hours: 6);
+      return false;
+    }
     final age = _sensorAge;
     if (tab.id == 2) return age >= const Duration(minutes: 30);
     if (tab.id == 3) return age >= const Duration(hours: 1);
     if (tab.id == 4) return age >= const Duration(hours: 6);
     return false;
+  }
+
+  /// How far back local+server samples reach (for unlocking tabs offline).
+  Duration get _historyCoverageAge {
+    final pool = <GlucoseSample>[
+      ...widget.samples,
+      ..._serverSamples,
+    ];
+    DateTime? oldest;
+    final now = DateTime.now();
+    for (final s in pool) {
+      if (s.value == null) continue;
+      final at = s.measuredAt.toLocal();
+      if (oldest == null || at.isBefore(oldest)) oldest = at;
+    }
+    if (oldest == null) return Duration.zero;
+    final age = now.difference(oldest);
+    return age.isNegative ? Duration.zero : age;
   }
 
   /// Unlocked graph ranges only (for selection fallbacks).
@@ -2617,29 +2647,52 @@ class _HomeChartState extends State<_HomeChart>
     super.didUpdateWidget(oldWidget);
     final hadLocal = oldWidget.samples.any((s) => s.value != null);
     final hasLocal = widget.samples.any((s) => s.value != null);
-    if (hadLocal && !hasLocal) {
+    final lostLink = oldWidget.connected && !widget.connected;
+    if ((hadLocal && !hasLocal) || lostLink) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _ensureLiveServerFallback();
+        if (!mounted) return;
+        if (lostLink || _barMode) {
+          _serverKey = null;
+          unawaited(_loadServerRange(forLive: !_barMode || range == 0));
+        } else {
+          _ensureLiveServerFallback();
+        }
       });
     }
   }
 
   void _ensureLiveServerFallback() {
-    if (range != 0) return;
-    if (_loadingServer || _serverKey == 'live6h') return;
-    // Bar mode always prefers a 6h hydrate so "all readings" is complete.
-    if (_barMode) {
-      unawaited(_loadServerRange(forLive: true));
+    if (_loadingServer) return;
+    // Chart mode / disconnected: always hydrate so restart still shows
+    // previous readings from the server/DB for today / selected window.
+    if (_barMode || !widget.connected) {
+      if (_serverKey == null || (_barMode && range > 0 && _serverKey == 'live6h')) {
+        unawaited(_loadServerRange(forLive: range == 0 || !_barMode));
+      }
       return;
     }
+    if (range != 0) return;
+    if (_serverKey == 'live6h') return;
     final hasLocal = widget.samples.any((s) => s.value != null);
     if (hasLocal) return;
     unawaited(_loadServerRange(forLive: true));
   }
 
+  int get _hoursSinceLocalMidnight {
+    final now = DateTime.now();
+    final start = DateTime(now.year, now.month, now.day);
+    return now.difference(start).inHours.clamp(1, 24) + 1;
+  }
+
   Future<void> _loadServerRange({bool forLive = false}) async {
-    final hours = forLive ? 6 : _hours;
+    // Prefer the selected tab window; when disconnected/restarted pull at least
+    // the current calendar day so chart mode is not empty.
+    var hours = forLive ? 6 : _hours;
     if (!forLive && hours <= 0) return;
+    if (!widget.connected || _barMode) {
+      final dayHours = _hoursSinceLocalMidnight;
+      if (hours < dayHours) hours = dayHours;
+    }
     final key = forLive ? 'live6h' : 'r$range-h$hours';
     if (_serverKey == key || _loadingServer) return;
     _loadingServer = true;
@@ -2648,7 +2701,7 @@ class _HomeChartState extends State<_HomeChart>
       final page = await widget.api.getGlucoseHistory(
         hours: hours <= 0 ? 6 : hours,
         page: 1,
-        pageSize: 120,
+        pageSize: 200,
       );
       final rawItems = page['items'];
       final mapped = <GlucoseSample>[];
@@ -2683,28 +2736,34 @@ class _HomeChartState extends State<_HomeChart>
   }
 
   List<GlucoseSample> _pointsForRange(BuildContext context) {
-    // Live / short windows: prefer local BLE buffer; longer ranges use server.
-    // Live bar chart prefers the 6h server hydrate when available.
-    final List<GlucoseSample> source;
-    if (range == 0 && _barMode && _serverSamples.isNotEmpty) {
-      source = _serverSamples;
-    } else if (range == 0 || range == 1) {
-      final hasLocal = widget.samples.any((s) => s.value != null);
-      source = (!hasLocal && _serverSamples.isNotEmpty)
-          ? _serverSamples
-          : widget.samples;
-    } else {
-      source = _serverSamples.isNotEmpty ? _serverSamples : widget.samples;
+    // Merge local SDK/DB buffer with server hydrate so chart mode still works
+    // after restart or sensor disconnect.
+    final merged = <String, GlucoseSample>{};
+    void take(GlucoseSample s) {
+      if (s.value == null) return;
+      final key = '${s.wearId}:${s.seq}:${s.measuredAt.toIso8601String()}';
+      merged[key] = s;
     }
+    for (final s in widget.samples) {
+      take(s);
+    }
+    for (final s in _serverSamples) {
+      take(s);
+    }
+    final source = merged.values.toList()
+      ..sort((a, b) => a.measuredAt.compareTo(b.measuredAt));
     final last = source.isEmpty ? null : source.last;
     final live = widget.latest;
     final key =
         '$range|$_barMode|${source.length}|${last?.seq}|${last?.wearId}|${live?.seq}|${live?.value}|${widget.connected}|$_serverKey|${widget.sensorActiveSince}';
     if (_pointsCacheKey == key) return _cachedPoints;
-    // Live gauge uses a short window; Live bar chart shows up to 6h of readings.
+    // Live gauge uses a short window; chart tabs use their span. When
+    // disconnected in chart mode with no span, fall back to "today".
     final cutoff = range == 0
         ? DateTime.now().subtract(
-            _barMode ? const Duration(hours: 6) : const Duration(minutes: 15),
+            _barMode
+                ? Duration(hours: _hoursSinceLocalMidnight)
+                : const Duration(minutes: 15),
           )
         : DateTime.now().subtract(_span);
     final raw = <GlucoseSample>[];
@@ -2771,13 +2830,17 @@ class _HomeChartState extends State<_HomeChart>
     setState(() {
       range = item;
       picked = null;
+      _serverKey = null;
+      _pointsCacheKey = null;
     });
     if (UiPerf.skipDecorativeMotion(context)) {
       _draw.value = 1;
     } else {
       _draw.forward(from: 0);
     }
-    if (item > 0) unawaited(_loadServerRange());
+    if (item > 0 || _barMode || !widget.connected) {
+      unawaited(_loadServerRange());
+    }
   }
 
   void _pick(double dx, double width, int count) {
@@ -2818,16 +2881,19 @@ class _HomeChartState extends State<_HomeChart>
     } else if (tabs.isNotEmpty && tabs.every((t) => t.id != range)) {
       range = tabs.first.id;
     }
-    final rawPoints = _pointsForRange(context);
+    final rawPoints = widget.warming ? const <GlucoseSample>[] : _pointsForRange(context);
     final points = _barMode ? _bucketForBars(rawPoints) : rawPoints;
     final values = points.map(_toMg).toList();
     final times = points.map((s) => s.measuredAt).toList();
     String shown(double mg) =>
         widget.mmol ? (mg / 18.0182).toStringAsFixed(1) : mg.round().toString();
     // Live tip matches Home card (5‑min cadence / reload via homeDisplayedLatest).
-    final liveSample = range == 0 && widget.latest?.value != null
-        ? widget.latest!
-        : (points.isNotEmpty ? points.last : null);
+    // Never show a live reading while the 2-hour warmup timer is active.
+    final liveSample = widget.warming
+        ? null
+        : (range == 0 && widget.latest?.value != null
+            ? widget.latest!
+            : (points.isNotEmpty ? points.last : null));
     final liveMg = liveSample == null ? null : _toMg(liveSample);
     final focus = values.isEmpty
         ? 0
@@ -2898,6 +2964,7 @@ class _HomeChartState extends State<_HomeChart>
                   range = 1;
                   picked = null;
                   _pointsCacheKey = null;
+                  _serverKey = null; // force reload for this window
                 });
                 if (UiPerf.skipDecorativeMotion(context)) {
                   _draw.value = 1;
@@ -3066,7 +3133,7 @@ class _HomeChartState extends State<_HomeChart>
                         ),
                       ),
                     ),
-                    if (widget.connected) chartToggle(),
+                    chartToggle(),
                   ],
                 ),
                 if (_graphTabs.isNotEmpty) ...[
@@ -3086,16 +3153,28 @@ class _HomeChartState extends State<_HomeChart>
                         ),
                       ),
                     ),
-                    if (widget.connected) ...[
-                      const SizedBox(width: 8),
-                      chartToggle(),
-                    ],
+                    const SizedBox(width: 8),
+                    chartToggle(),
                   ],
                 ),
               const SizedBox(height: 12),
               SizedBox(
                 height: values.isNotEmpty || liveMg != null ? 250 : 190,
-                child: !widget.connected
+                child: showBarPlot
+                    ? LayoutBuilder(
+                        builder: (context, constraints) {
+                          return UiPerf.skipDecorativeMotion(context)
+                              ? paintChart(1.0, constraints)
+                              : AnimatedBuilder(
+                                  animation: _draw,
+                                  builder: (_, __) => paintChart(
+                                    Curves.easeOutCubic.transform(_draw.value),
+                                    constraints,
+                                  ),
+                                );
+                        },
+                      )
+                    : (!widget.connected && !_barMode)
                     ? GestureDetector(
                         onTap: widget.onConnect,
                         child: const Center(
@@ -3112,20 +3191,6 @@ class _HomeChartState extends State<_HomeChart>
                             ),
                           ),
                         ),
-                      )
-                    : showBarPlot
-                    ? LayoutBuilder(
-                        builder: (context, constraints) {
-                          return UiPerf.skipDecorativeMotion(context)
-                              ? paintChart(1.0, constraints)
-                              : AnimatedBuilder(
-                                  animation: _draw,
-                                  builder: (_, __) => paintChart(
-                                    Curves.easeOutCubic.transform(_draw.value),
-                                    constraints,
-                                  ),
-                                );
-                        },
                       )
                     : showGauge
                     ? GestureDetector(
@@ -3154,14 +3219,32 @@ class _HomeChartState extends State<_HomeChart>
                         },
                       )
                     : Center(
-                        child: Text(
-                          _barMode
-                              ? 'No readings yet for the bar chart'
-                              : range == 0
-                              ? 'Collecting live glucose readings'
-                              : 'Collecting ${_currentTab.label} trend…',
-                          style: const TextStyle(
-                            color: AppColors.textSecondary,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 20),
+                          child: Text(
+                            widget.warming
+                                ? 'Sensor is warming up. Live readings will appear after the 2-hour calibration.'
+                                : !widget.connected
+                                ? (_barMode
+                                    ? 'Device was disconnected. No readings in this time range.'
+                                    : 'Device is not connected. Connect your device to see live glucose readings.')
+                                : _barMode
+                                ? 'No readings yet for this time range'
+                                : range == 0
+                                ? 'Collecting live glucose readings'
+                                : 'Collecting ${_currentTab.label} trend…',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: widget.warming
+                                  ? AppColors.primary
+                                  : !widget.connected
+                                  ? AppColors.danger
+                                  : AppColors.textSecondary,
+                              fontWeight: widget.warming || !widget.connected
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                              height: 1.35,
+                            ),
                           ),
                         ),
                       ),

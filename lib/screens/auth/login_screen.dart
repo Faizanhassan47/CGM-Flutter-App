@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../../core/app_theme.dart';
+import '../../services/api_service.dart';
 import '../../services/google_auth_service.dart';
 import '../../state/app_controller.dart';
 import '../../widgets/brand_header.dart';
@@ -82,6 +83,14 @@ class _LoginScreenState extends State<LoginScreen> {
         email: account.email,
         photoUrl: account.photoUrl,
       );
+    } on ApiException catch (e) {
+      setState(() {
+        validationError = e.statusCode == 503 || e.isQueueBusy
+            ? 'Server is waking up. Tap Google again in a moment.'
+            : (e.message.isNotEmpty
+                ? e.message
+                : 'Google sign-in failed. Try again, or sign in with email.');
+      });
     } catch (e) {
       final raw = e.toString();
       setState(() => validationError = raw.contains('ApiException: 10')

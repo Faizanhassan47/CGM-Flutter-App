@@ -17,8 +17,24 @@ import 'services/api_service.dart';
 import 'services/notification_service.dart';
 import 'services/app_update_service.dart';
 import 'screens/app_update_gate.dart';
+import 'features/floating_widget/widgets/floating_glucose_widget.dart';
 import 'state/app_controller.dart';
 import 'widgets/app_loading.dart';
+
+/// Overlay isolate entry — required by flutter_overlay_window.
+@pragma('vm:entry-point')
+void overlayMain() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(
+    const MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: Material(
+        type: MaterialType.transparency,
+        child: FloatingGlucoseWidget(),
+      ),
+    ),
+  );
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();

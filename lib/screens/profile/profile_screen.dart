@@ -5,6 +5,7 @@ import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../core/app_theme.dart';
 import '../../core/ui_perf.dart';
+import '../../features/floating_widget/screens/floating_widget_settings_screen.dart';
 import '../../state/app_controller.dart';
 import '../../widgets/app_animations.dart';
 import '../../widgets/page_top_bar.dart';
@@ -385,6 +386,24 @@ class ProfileScreen extends StatelessWidget {
                         );
                       },
                     ),
+                    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ...[
+                      _buildDivider(),
+                      _buildSettingsTile(
+                        icon: Icons.picture_in_picture_alt_rounded,
+                        title: 'Floating Glucose Widget',
+                        subtitle: 'Live reading over other apps',
+                        onTap: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => FloatingWidgetSettingsScreen(
+                                controller: controller,
+                                service: controller.floatingWidget,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                     _buildDivider(),
                     _buildSettingsTile(
                       icon: Icons.lock_outline_rounded,

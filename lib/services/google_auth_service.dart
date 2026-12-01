@@ -20,9 +20,26 @@ class GoogleAuthService {
     );
   }
 
+  /// Clears the cached Google session so the next sign-in shows the account picker.
+  static Future<void> signOut() async {
+    final client = _client;
+    if (client == null) return;
+    try {
+      await client.signOut();
+    } catch (_) {}
+    try {
+      await client.disconnect();
+    } catch (_) {}
+  }
+
   /// Returns null when the user cancels.
+  /// Always clears the previous Google session first so multi-account users
+  /// can pick a different Gmail after logout.
   static Future<GoogleSignInAccount?> signIn() async {
     final client = _clientOrThrow();
+    try {
+      await client.signOut();
+    } catch (_) {}
     return client.signIn();
   }
 }
