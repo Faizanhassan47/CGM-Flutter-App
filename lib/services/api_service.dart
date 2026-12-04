@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -287,20 +287,17 @@ class ApiService {
       await AxiosInstance.restoreTokens();
       _accessToken = AxiosInstance.accessToken;
       _refreshToken = AxiosInstance.refreshToken;
-      if (_accessToken == null) return false;
-      try {
-        await getProfile();
-        return true;
-      } on ApiException catch (e) {
-        if (e.statusCode == 401) {
-          // Soft expiry: refresh + DB AccessToken update; stay signed in.
-          if (await _refresh()) return true;
-          // Only log out when refresh itself is invalid/expired.
-          await _clearTokens();
-          return false;
-        }
-        rethrow;
+      if (_accessToken == null || _accessToken!.isEmpty) return false;
+      // Do not hit GET /api/Profile here — me is cached locally after login
+      // and refreshed only on Profile / Family / Setup screens.
+      // Soft-check token via refresh when Axios already knows it's expired.
+      if (AxiosInstance.accessToken == null ||
+          AxiosInstance.accessToken!.isEmpty) {
+        if (await _refresh()) return true;
+        await _clearTokens();
+        return false;
       }
+      return true;
     } catch (e) {
       debugPrint('[API] Failed to restore session from secure storage: $e');
       // Keep tokens on transient errors — do not force logout.
@@ -410,6 +407,8 @@ class ApiService {
         'dateOfBirth': dateOfBirth!.trim(),
       if (gender?.trim().isNotEmpty == true) 'gender': gender!.trim(),
       'preferredGlucoseUnit': preferredGlucoseUnit,
+      // Lets backend assign Users.Role = User for mobile signups.
+      'deviceInfo': 'Circle Flutter CGM',
     });
     final map = _map(data);
     final access = map['accessToken']?.toString();
@@ -431,6 +430,8 @@ class ApiService {
     final data = await _publicPost(ApiRoutes.authVerifyEmail, {
       'email': email,
       'code': code,
+      // Lets backend assign Users.Role = User for mobile signups.
+      'deviceInfo': 'Circle Flutter CGM',
     });
     final map = _map(data);
     await _saveTokens('${map['accessToken']}', '${map['refreshToken']}');
@@ -471,6 +472,8 @@ class ApiService {
   }) async {
     await _publicPost(ApiRoutes.authResetPassword, {
       'email': email,
+      // Backend accepts OTP code or verified reset token under any of these keys.
+      'code': token,
       'token': token,
       'tokenOrCode': token,
       'newPassword': newPassword,
@@ -658,6 +661,10 @@ class ApiService {
   }
 
   /// Activates a device & starts sensor session, saving IDs to secure storage.
+  ///
+  /// If [bluetoothName]/serial already exists in CGMDevices (`isKnownDevice`),
+  /// warm-up is skipped (no Home cooldown). New BLE ids get the full countdown
+  /// and a `sensor_sessions` warm-up row.
   Future<BackendBinding> activateDevice({
     required String deviceSerial,
     required String sensorSerial,
@@ -679,10 +686,15 @@ class ApiService {
       throw const ApiException('Server did not return a device ID.');
     }
 
+    final knownBle = device['isKnownDevice'] == true ||
+        '${device['isKnownDevice']}'.toLowerCase() == 'true';
+    final warmupMins = knownBle ? 0 : AppConfig.sensorWarmupMinutes;
+
     final sensor = await startSensor(
       deviceId: deviceId,
       sensorIdentifier: sensorSerial,
-      warmupMinutes: AppConfig.sensorWarmupMinutes,
+      warmupMinutes: warmupMins,
+      skipWarmup: knownBle,
     );
 
     final sensorId = _int(sensor['id']);
@@ -694,7 +706,10 @@ class ApiService {
     var session = sensor['session'];
     if (session is! Map) {
       try {
-        session = await activateSensorSession(sensorId: sensorSerial);
+        session = await activateSensorSession(
+          sensorId: sensorSerial,
+          skipWarmup: knownBle,
+        );
       } catch (_) {
         session = null;
       }
@@ -761,12 +776,17 @@ class ApiService {
     required int deviceId,
     required String sensorIdentifier,
     int? warmupMinutes,
+    bool skipWarmup = false,
     int lifespanDays = 14,
   }) async {
+    final mins = skipWarmup
+        ? 0
+        : (warmupMinutes ?? AppConfig.sensorWarmupMinutes);
     final res = await post(ApiRoutes.sensorsStart, {
       'deviceId': deviceId,
       'sensorIdentifier': sensorIdentifier,
-      'warmupMinutes': warmupMinutes ?? AppConfig.sensorWarmupMinutes,
+      'warmupMinutes': mins,
+      'skipWarmup': skipWarmup || mins == 0,
       'lifespanDays': lifespanDays,
     });
     return _map(res);
@@ -838,6 +858,26 @@ class ApiService {
     final res = await post(ApiRoutes.sensorReady, {
       'id': id,
       'bleReady': bleReady,
+    });
+    return _map(res);
+  }
+
+  /// Permanent early removal after multi-step client confirmation.
+  Future<Map<String, dynamic>> permanentlyUnpairSensor({
+    required String confirmPhrase,
+    required bool acknowledgeCannotRepair,
+    required bool acknowledgeLifeLost,
+    required bool acknowledgeMonitoringStops,
+    required bool acknowledgeReplacementRequired,
+    String? reason,
+  }) async {
+    final res = await post(ApiRoutes.sensorUnpair, {
+      'confirmPhrase': confirmPhrase,
+      'acknowledgeCannotRepair': acknowledgeCannotRepair,
+      'acknowledgeLifeLost': acknowledgeLifeLost,
+      'acknowledgeMonitoringStops': acknowledgeMonitoringStops,
+      'acknowledgeReplacementRequired': acknowledgeReplacementRequired,
+      if (reason != null && reason.isNotEmpty) 'reason': reason,
     });
     return _map(res);
   }

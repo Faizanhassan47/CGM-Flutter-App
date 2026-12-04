@@ -8,9 +8,10 @@ abstract final class LoginApis {
   static const login = Endpoints.login;
   static const social = Endpoints.social;
 
-  /// Called after successful auth (session hydrate).
+  /// Called after successful auth (session hydrate). Me is fetched once and
+  /// cached locally — other screens read MeStore, not this GET again.
   static const afterLogin = <ApiEndpoint>[
-    Endpoints.profileGet,
+    Endpoints.me,
     Endpoints.sensorsActive,
     Endpoints.notificationEndpoints,
     Endpoints.glucoseHub,

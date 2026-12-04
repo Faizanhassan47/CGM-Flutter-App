@@ -45,8 +45,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
   int _totalCount = 0;
   String? _loadError;
 
-  /// One page = 100 readings. "Load more" fetches the next page.
+  /// Server page size (API max 100). Extra local rows stay in the file queue
+  /// until the 5‑min bulk upload or pull-to-refresh flush.
   static const _pageSize = 50;
+  /// Soft cap for in-memory history rows before paging/trim.
+  static const _maxLoadedReadings = 500;
   final GlobalKey<_ZoomableTrendChartState> _trendChartKey =
       GlobalKey<_ZoomableTrendChartState>();
 
@@ -190,12 +193,19 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 '${s.wearId}:${s.seq}:${s.measuredAt.millisecondsSinceEpoch}';
             if (existing.add(key)) _serverSamples.add(s);
           }
+          if (_serverSamples.length > _maxLoadedReadings) {
+            _serverSamples = _serverSamples.sublist(0, _maxLoadedReadings);
+          }
         } else {
-          _serverSamples = mapped;
+          _serverSamples = mapped.length > _maxLoadedReadings
+              ? mapped.sublist(0, _maxLoadedReadings)
+              : mapped;
         }
         _serverSummary = summary;
         _page = page;
-        _hasMore = historyPage['hasMore'] == true;
+        // Cap in-memory rows; more data stays on server / file queue.
+        _hasMore = historyPage['hasMore'] == true &&
+            _serverSamples.length < _maxLoadedReadings;
         _totalCount = historyPage['totalCount'] is num
             ? (historyPage['totalCount'] as num).toInt()
             : _serverSamples.length;
@@ -359,6 +369,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
           child: RefreshIndicator(
             color: AppTheme.primaryPurple,
             onRefresh: () async {
+              // History pull: push all pending + live queue to DB now, reload.
+              await widget.controller.flushPendingUploads();
               await widget.controller.refreshHistory();
               await _loadFromServer();
             },

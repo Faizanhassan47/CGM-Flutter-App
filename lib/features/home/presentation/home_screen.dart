@@ -18,6 +18,7 @@ import '../../../screens/wellness/daily_activities_screen.dart';
 import '../../../screens/wellness/meal_reminders_screen.dart';
 import '../../../screens/wellness/water_reminders_screen.dart';
 import '../../../screens/wellness/wellness_screen.dart';
+import '../../../services/bluetooth_connection_guard.dart';
 import '../data/sensor_session_store.dart';
 
 class HomeScreen extends StatelessWidget {
@@ -48,8 +49,16 @@ class HomeScreen extends StatelessWidget {
       return ValueListenableBuilder<int>(
         valueListenable: controller.telemetryRevision,
         builder: (context, _, __) {
-          final isConnected =
+          final isBleLive =
               controller.connection == CgmConnectionState.connected;
+          final hasPaired = controller.hasPairedSensor;
+          // Red disconnect only when nothing is paired — not during reopen reconnect.
+          final showDisconnectError = controller.showSensorDisconnectedError;
+          // Treat paired+reconnecting as "still linked" for status chrome.
+          final isConnected = isBleLive ||
+              (hasPaired &&
+                  controller.connection != CgmConnectionState.scanning &&
+                  !showDisconnectError);
           final heating = controller.isSensorWarming;
           final awaitingReady = controller.isAwaitingSensorReady;
           final warmupEnd = controller.sensorWarmupEndAt;
@@ -59,7 +68,12 @@ class HomeScreen extends StatelessWidget {
           // DB `sensor_sessions.status=active` wins over local wear/SDK clocks.
           final sessionActive =
               sessionStatus == 'active' || sessionStatus == 'ended';
+          // Day-11 etc.: sensor already past 2h warm-up — never invent countdown.
+          final pastWarmupByAge = controller.pastWarmupBySensorAge;
+          // BLE already in CGMDevices → no cooldown timer on Home.
+          final knownBle = controller.knownBleSkipsWarmup;
           // Home live card: 5‑min cadence (or reload). Falls back to history.
+          // After reopen, keep last reading until a fresh BLE frame arrives.
           GlucoseSample? sample = controller.homeDisplayedLatest;
           if (sample?.value == null) {
             for (var i = controller.history.length - 1; i >= 0; i--) {
@@ -81,15 +95,18 @@ class HomeScreen extends StatelessWidget {
           final highT = controller.targetHigh;
           final isUrgentLow = mg != null && mg < 55;
           final inTarget = mg != null && mg >= lowT && mg <= highT;
-          final hideLive =
-              !sessionActive && controller.suppressWarmupReadings;
-          // Live reading only while BLE is connected — never show cached as live.
-          final showReading = isConnected && mg != null && !hideLive;
+          final hideLive = !sessionActive &&
+              !pastWarmupByAge &&
+              !knownBle &&
+              controller.suppressWarmupReadings;
+          // Show last reading even while BLE reconnects after app reopen.
+          final showReading = mg != null && !hideLive && hasPaired;
 
           // Prefer live controller deadline. Ignore local wear+120m inventing
-          // a warm-up when the backend session is already active.
+          // a warm-up when the backend session is already active / sensor aged /
+          // BLE already stored in CGMDevices.
           final wearStart = controller.wear?.activatedAt.toLocal();
-          final wearEnds = sessionActive
+          final wearEnds = (sessionActive || pastWarmupByAge || knownBle)
               ? null
               : wearStart?.add(
                   Duration(
@@ -100,7 +117,7 @@ class HomeScreen extends StatelessWidget {
             controller.activeSensorSession,
           )?.toLocal();
           DateTime? effectiveWarmupEnd;
-          if (!sessionActive) {
+          if (!sessionActive && !pastWarmupByAge && !knownBle) {
             for (final candidate in [warmupEnd, wearEnds, sessionEnds]) {
               if (candidate == null) continue;
               if (!DateTime.now().isBefore(candidate)) continue;
@@ -111,6 +128,8 @@ class HomeScreen extends StatelessWidget {
             }
           }
           final showWarmupTimer = !sessionActive &&
+              !pastWarmupByAge &&
+              !knownBle &&
               effectiveWarmupEnd != null &&
               (heating ||
                   sample?.warmup == true ||
@@ -142,6 +161,8 @@ class HomeScreen extends StatelessWidget {
                   context,
                   mg: showReading ? mg : null,
                   isConnected: isConnected,
+                  isBleLive: isBleLive,
+                  showDisconnectError: showDisconnectError,
                   inTarget: inTarget,
                   isUrgentLow: isUrgentLow,
                   isHigh: showReading && mg > highT,
@@ -157,10 +178,11 @@ class HomeScreen extends StatelessWidget {
                   highT,
                   isConnected,
                   isMmol,
+                  bleLive: isBleLive,
                   warming: false,
                 ),
                 const SizedBox(height: 14),
-                _statGrid(isConnected, lowT, highT),
+                _statGrid(isConnected),
               ],
             ],
           );
@@ -193,10 +215,8 @@ class HomeScreen extends StatelessWidget {
         child: RefreshIndicator(
           color: AppTheme.primaryPurple,
           onRefresh: () async {
-            await controller.withBusy(() async {
-              await controller.refreshLiveGlucose();
-              await controller.loadReports();
-            });
+            // Pull-to-refresh: live reading → DB instantly (every time).
+            await controller.refreshLiveGlucose();
           },
           child: ListView(
             cacheExtent: UiPerf.listCacheExtent(context),
@@ -314,6 +334,8 @@ class HomeScreen extends StatelessWidget {
     BuildContext context, {
     required int? mg,
     required bool isConnected,
+    required bool isBleLive,
+    required bool showDisconnectError,
     required bool inTarget,
     required bool isUrgentLow,
     required bool isHigh,
@@ -329,8 +351,10 @@ class HomeScreen extends StatelessWidget {
       }
     }
     final warming = controller.suppressWarmupReadings;
-    final label = !isConnected
+    final label = showDisconnectError
         ? 'No sensor'
+        : !isBleLive
+        ? 'Reconnecting'
         : mg == null
         ? 'Waiting'
         : isUrgentLow
@@ -344,6 +368,22 @@ class HomeScreen extends StatelessWidget {
         ? AppColors.danger
         : AppColors.success;
     final refreshing = controller.refreshingLive;
+    final readingAt = scannedAt ?? lastSample?.measuredAt;
+    final subtitle = !controller.bluetoothAdapterOn
+        ? (readingAt == null
+            ? 'Bluetooth is off — live monitoring interrupted'
+            : 'Bluetooth is off. Last reading ${DateFormat.jm().format(readingAt.toLocal())}')
+        : showDisconnectError
+        ? (lastSample == null
+            ? 'Device is not connected'
+            : 'Device is not connected. Last reading ${DateFormat.jm().format(lastSample.measuredAt.toLocal())}')
+        : !isBleLive
+        ? (readingAt == null
+            ? 'Reconnecting to sensor…'
+            : 'Reconnecting… last reading at ${DateFormat.jm().format(readingAt.toLocal())}')
+        : readingAt == null
+        ? 'No reading yet'
+        : 'Last reading at ${DateFormat.jm().format(readingAt.toLocal())}';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -364,6 +404,7 @@ class HomeScreen extends StatelessWidget {
               tooltip: 'Refresh sensor reading',
               onPressed: refreshing
                   ? null
+                  // Reload icon: same as pull — live reading → DB instantly.
                   : () => unawaited(controller.refreshLiveGlucose()),
               icon: refreshing
                   ? const SizedBox(
@@ -387,26 +428,14 @@ class HomeScreen extends StatelessWidget {
         ),
         const SizedBox(height: 4),
         GestureDetector(
-          onTap: !isConnected
-              ? () => Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => DeviceSetupScreen(controller: controller),
-                  ),
-                )
-              : null,
+          onTap: !isBleLive ? () => _openDeviceConnection(context) : null,
           child: Text(
-            !isConnected
-                ? (lastSample == null
-                      ? 'Device is not connected'
-                      : 'Device is not connected. Last reading ${DateFormat.jm().format(lastSample.measuredAt)}')
-                : scannedAt == null
-                ? 'No reading yet'
-                : 'Last reading at ${DateFormat.jm().format(scannedAt.toLocal())}',
+            subtitle,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 13,
-              color: !isConnected
+              color: !isBleLive
                   ? AppColors.danger
                   : AppColors.textSecondary,
               fontWeight: FontWeight.w700,
@@ -416,33 +445,66 @@ class HomeScreen extends StatelessWidget {
         if (mg != null && !warming) ...[
           const SizedBox(height: 6),
           Text(
-            !isConnected ? 'Last reading' : label,
+            !isBleLive ? 'Last reading' : label,
             style: TextStyle(
-              color: !isConnected ? AppColors.textSecondary : chipColor,
+              color: !isBleLive ? AppColors.textSecondary : chipColor,
               fontWeight: FontWeight.w700,
               fontSize: 13,
             ),
           ),
         ],
-        if (!isConnected && controller.wear == null) ...[
+        // BLE disconnected → route to device setup / connection screen.
+        if (!isBleLive) ...[
           const SizedBox(height: 12),
-          FilledButton(
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => DeviceSetupScreen(controller: controller),
-              ),
+          FilledButton.icon(
+            onPressed: () => _openDeviceConnection(context),
+            icon: Icon(
+              showDisconnectError
+                  ? Icons.bluetooth_searching_rounded
+                  : Icons.bluetooth_disabled_rounded,
+              size: 20,
+            ),
+            label: Text(
+              !controller.bluetoothAdapterOn
+                  ? 'Enable Bluetooth'
+                  : showDisconnectError
+                      ? 'Connect sensor'
+                      : 'Reconnect device',
             ),
             style: FilledButton.styleFrom(
               backgroundColor: AppColors.primary,
-              minimumSize: const Size.fromHeight(46),
+              foregroundColor: Colors.white,
+              minimumSize: const Size.fromHeight(48),
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(24),
               ),
             ),
-            child: const Text('Connect sensor'),
           ),
         ],
       ],
+    );
+  }
+
+  void _openDeviceConnection(BuildContext context) {
+    // Phone Bluetooth off → ask OS to enable first; else open pairing/setup.
+    if (!controller.bluetoothAdapterOn) {
+      unawaited(() async {
+        final ok = await BluetoothConnectionGuard.requestEnableBluetooth();
+        if (!context.mounted) return;
+        if (!ok) {
+          Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => DeviceSetupScreen(controller: controller),
+            ),
+          );
+        }
+      }());
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DeviceSetupScreen(controller: controller),
+      ),
     );
   }
 
@@ -452,6 +514,7 @@ class HomeScreen extends StatelessWidget {
     double highT,
     bool isConnected,
     bool mmol, {
+    bool bleLive = false,
     bool warming = false,
   }) {
     return RepaintBoundary(
@@ -462,19 +525,16 @@ class HomeScreen extends StatelessWidget {
         high: highT,
         mmol: mmol,
         connected: isConnected,
+        bleLive: bleLive,
         warming: warming,
         sensorActiveSince: controller.wear?.activatedAt,
         api: controller.api,
-        onConnect: () => Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => DeviceSetupScreen(controller: controller),
-          ),
-        ),
+        onConnect: () => _openDeviceConnection(context),
       ),
     );
   }
 
-  Widget _statGrid(bool isConnected, double lowT, double highT) {
+  Widget _statGrid(bool isConnected) {
     final cutoff = DateTime.now().subtract(const Duration(hours: 12));
     final values = <double>[];
     if (isConnected) {
@@ -489,22 +549,10 @@ class HomeScreen extends StatelessWidget {
     final avg = values.isEmpty
         ? null
         : (values.reduce((a, b) => a + b) / values.length).round();
-    final tir = values.isEmpty
-        ? null
-        : (values.where((v) => v >= lowT && v <= highT).length /
-                  values.length *
-                  100)
-              .round();
-    // Battery % hidden on Home.
-    // final mv = controller.deviceStatus?.batteryMv;
-    // final battery = mv == null
-    //     ? null
-    //     : (((mv - 2600) / 400) * 100).clamp(0, 100).round();
     final wear = controller.wear;
     String life = '--';
     String lifeNote = '';
     var status = isConnected ? 'Ready' : 'Offline';
-    // var statusNote = battery == null ? '' : 'Battery $battery%';
     var statusNote = '';
     if (wear != null || controller.sensorLifeStartedAt != null) {
       final days = controller.sensorLifeRemainingDays;
@@ -518,51 +566,51 @@ class HomeScreen extends StatelessWidget {
         statusNote = 'Confirming sensor readiness';
       }
     }
-    return GridView.count(
-      crossAxisCount: 2,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      mainAxisSpacing: 10,
-      crossAxisSpacing: 10,
-      childAspectRatio: 1.55,
-      children: [
-        _stat(
-          Icons.medication_outlined,
-          AppColors.primarySoft,
-          AppColors.primary,
-          'Average',
-          avg == null ? '--' : '$avg',
-          'mg/dL',
-          false,
-        ),
-        _stat(
-          Icons.restaurant_outlined,
-          AppColors.primary,
-          Colors.white,
-          'Time in range',
-          tir == null ? '--' : '$tir%',
-          'last 12 hours',
-          true,
-        ),
-        _stat(
-          Icons.touch_app_outlined,
-          AppColors.primarySoft,
-          AppColors.primary,
-          'Sensor life',
-          life,
-          lifeNote,
-          false,
-        ),
-        _stat(
-          Icons.bolt,
-          AppColors.primarySoft,
-          AppColors.success,
-          'Status',
-          status,
-          statusNote,
-          false,
-        ),
-      ],
+    // One row of three equal cards under live reading.
+    return SizedBox(
+      height: 108,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: _stat(
+              Icons.medication_outlined,
+              AppColors.primarySoft,
+              AppColors.primary,
+              'Average',
+              avg == null ? '--' : '$avg',
+              'mg/dL · 12h',
+              false,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: _stat(
+              Icons.touch_app_outlined,
+              AppColors.primarySoft,
+              AppColors.primary,
+              'Sensor life',
+              life,
+              lifeNote.isEmpty ? '14-day life' : lifeNote,
+              false,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: _stat(
+              Icons.bolt,
+              AppColors.primarySoft,
+              AppColors.success,
+              'Status',
+              status,
+              statusNote.isEmpty
+                  ? (isConnected ? 'Streaming' : 'No link')
+                  : statusNote,
+              false,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -577,8 +625,9 @@ class HomeScreen extends StatelessWidget {
   ) {
     final titleColor = filled ? Colors.white70 : AppColors.textSecondary;
     final valueColor = filled ? Colors.white : AppColors.textPrimary;
+    final compactValue = value.length > 7;
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(18),
@@ -591,14 +640,16 @@ class HomeScreen extends StatelessWidget {
               Expanded(
                 child: Text(
                   title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 13,
+                    fontSize: 12,
                     color: titleColor,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
-              Icon(icon, size: 18, color: fg),
+              Icon(icon, size: 16, color: fg),
             ],
           ),
           const Spacer(),
@@ -607,19 +658,19 @@ class HomeScreen extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              fontSize: value.length > 6 ? 18 : 26,
+              fontSize: compactValue ? 16 : 22,
               fontWeight: FontWeight.w800,
               color: valueColor,
-              height: 1,
+              height: 1.05,
             ),
           ),
-          if (note.isNotEmpty)
-            Text(
-              note,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: titleColor),
-            ),
+          const SizedBox(height: 2),
+          Text(
+            note.isEmpty ? ' ' : note,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11, color: titleColor, height: 1.1),
+          ),
         ],
       ),
     );
@@ -689,13 +740,19 @@ class HomeScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    isConnected ? 'Connected' : 'Reconnecting...',
+                    controller.showSensorDisconnectedError
+                        ? 'Not connected'
+                        : controller.isBleConnected
+                            ? 'Connected'
+                            : 'Reconnecting...',
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
-                      color: isConnected
-                          ? AppTheme.successGreen
-                          : AppTheme.darkPurple,
+                      color: controller.showSensorDisconnectedError
+                          ? AppColors.danger
+                          : controller.isBleConnected
+                              ? AppTheme.successGreen
+                              : AppTheme.darkPurple,
                     ),
                   ),
                 ],
@@ -1368,7 +1425,6 @@ class HomeScreen extends StatelessWidget {
     }).toList();
 
     int? avg12h;
-    int tir12h = 0;
     int lowCount12h = 0;
     int highCount12h = 0;
     double? trendDiff12h;
@@ -1379,11 +1435,6 @@ class HomeScreen extends StatelessWidget {
           .toList();
       final sum = values.reduce((a, b) => a + b);
       avg12h = (sum / values.length).round();
-
-      final inTargetCount = values
-          .where((v) => v >= lowTarget && v <= highTarget)
-          .length;
-      tir12h = ((inTargetCount / values.length) * 100).round();
 
       lowCount12h = values.where((v) => v < lowTarget).length;
       highCount12h = values.where((v) => v > highTarget).length;
@@ -1484,7 +1535,7 @@ class HomeScreen extends StatelessWidget {
     } else {
       title = 'Optimal Glycemic Control Ã¢â‚¬Â¢ Balanced Diet';
       advice =
-          'Excellent stability over the past 12 hours ($tir12h% Time in Range). Maintain your metabolic state with whole grains, lean proteins, and unsaturated fats.';
+          'Excellent stability over the past 12 hours. Maintain your metabolic state with whole grains, lean proteins, and unsaturated fats.';
       foods = [
         'Quinoa bowl with avocado & chicken',
         'Steel-cut oats with flaxseeds',
@@ -1583,19 +1634,6 @@ class HomeScreen extends StatelessWidget {
                     label: '12h Avg',
                     value: avg12h != null ? '$avg12h' : '--',
                     unit: 'mg/dL',
-                  ),
-                  Container(
-                    width: 1,
-                    height: 24,
-                    color: AppPalette.hexFFE5DCF4,
-                  ),
-                  _build12hStatItem(
-                    label: '12h TIR',
-                    value: '$tir12h%',
-                    unit: 'in target',
-                    valueColor: tir12h >= 70
-                        ? AppPalette.hexFF15803D
-                        : AppPalette.hexFFD97706,
                   ),
                   Container(
                     width: 1,
@@ -2518,6 +2556,7 @@ class _HomeChart extends StatefulWidget {
     required this.connected,
     required this.onConnect,
     required this.api,
+    this.bleLive = false,
     this.warming = false,
     this.sensorActiveSince,
   });
@@ -2527,6 +2566,8 @@ class _HomeChart extends StatefulWidget {
   final double high;
   final bool mmol;
   final bool connected;
+  /// True only when BLE is actually connected (not "reconnecting" hold).
+  final bool bleLive;
   final bool warming;
   /// Sensor session start — used with history age to unlock chart tabs.
   final DateTime? sensorActiveSince;
@@ -3288,10 +3329,10 @@ class _HomeChartState extends State<_HomeChart>
               ] else
                 Row(
                   children: [
-                    const Expanded(
+                    Expanded(
                       child: Text(
-                        'Live readings',
-                        style: TextStyle(
+                        widget.bleLive ? 'Live readings' : 'Last reading',
+                        style: const TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w800,
                           color: AppColors.textPrimary,

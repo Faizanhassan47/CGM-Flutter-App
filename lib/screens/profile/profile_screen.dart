@@ -17,7 +17,7 @@ import 'privacy_security_dialog.dart';
 import '../reports/reports_screen.dart';
 import 'diet_assistant_screen.dart';
 
-class ProfileScreen extends StatelessWidget {
+class ProfileScreen extends StatefulWidget {
   const ProfileScreen({
     super.key,
     required this.controller,
@@ -31,29 +31,53 @@ class ProfileScreen extends StatelessWidget {
   final int tabIndex;
 
   @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+  bool _meFetched = false;
+
+  AppController get controller => widget.controller;
+
+  void _refreshMeOnce() {
+    if (!mounted || _meFetched) return;
+    _meFetched = true;
+    unawaited(widget.controller.refreshMe());
+  }
+
+  @override
   Widget build(BuildContext context) {
     // Rebuild when profile fields (avatar, name) change and when this tab is shown.
-    final tabListenable = activeTabListenable;
+    final tabListenable = widget.activeTabListenable;
     return ListenableBuilder(
-      listenable: controller,
+      listenable: widget.controller,
       builder: (context, _) {
-        // Fix stale `avatars/...` keys after hot reload (never during build notify).
+        // Fix stale `avatars/...` keys from local me cache (no network).
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          controller.ensureProfilePictureResolved();
+          widget.controller.ensureProfilePictureResolved();
         });
         if (tabListenable != null) {
           return ValueListenableBuilder<int>(
             valueListenable: tabListenable,
-            builder: (context, active, _) =>
-                _buildBody(context, liveTelemetry: active == tabIndex),
+            builder: (context, active, _) {
+              // Hit me only the first time the user opens the Profile tab.
+              if (active == widget.tabIndex) _refreshMeOnce();
+              return _buildBody(
+                context,
+                liveTelemetry: active == widget.tabIndex,
+              );
+            },
           );
         }
-        return _buildBody(context, liveTelemetry: isActive);
+        // Standalone route (not a tab) — refresh once on first build.
+        WidgetsBinding.instance.addPostFrameCallback((_) => _refreshMeOnce());
+        return _buildBody(context, liveTelemetry: widget.isActive);
       },
     );
   }
 
   Widget _buildBody(BuildContext context, {required bool liveTelemetry}) {
+    final controller = widget.controller;
     final isConnected = controller.connection == CgmConnectionState.connected;
     final statusText = isConnected ? 'Connected' : 'Disconnected';
 
@@ -385,8 +409,8 @@ class ProfileScreen extends StatelessWidget {
                     _buildDivider(),
                     _buildSettingsTile(
                       icon: Icons.link_rounded,
-                      title: 'Linked CGM Device',
-                      subtitle: 'View device details and settings',
+                      title: 'Sensor Management',
+                      subtitle: 'Reconnect, lifespan, and protected removal',
                       onTap: () {
                         Navigator.of(context).push(
                           MaterialPageRoute(

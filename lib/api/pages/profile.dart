@@ -5,7 +5,7 @@ import '../endpoints.dart';
 abstract final class ProfileApis {
   ProfileApis._();
 
-  static const profileGet = Endpoints.profileGet;
+  static const profileGet = Endpoints.me;
   static const profilePut = Endpoints.profilePut;
   static const profilePictureGet = Endpoints.profilePictureGet;
   static const profilePicturePost = Endpoints.profilePicturePost;

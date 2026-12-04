@@ -134,8 +134,12 @@ class _MealRemindersScreenState extends State<MealRemindersScreen> {
         ),
       ),
     );
-    name.dispose();
-    time.dispose();
+    // Dispose after the sheet finishes closing — disposing immediately on
+    // Cancel crashes the TextFields still in the exit animation.
+    Future<void>.delayed(const Duration(milliseconds: 300), () {
+      name.dispose();
+      time.dispose();
+    });
     if (result == null) return;
     try {
       final row = await widget.api.createMealReminderSchedule({

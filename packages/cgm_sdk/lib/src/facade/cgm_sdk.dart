@@ -52,6 +52,9 @@ class CgmSdk {
 
   static _Core? _c;
 
+  /// True after a successful [init] (even if BLE reconnect is still in flight).
+  static bool get isInitialized => _c != null;
+
   static _Core _core() {
     final c = _c;
     if (c == null) throw CgmSdkException(CgmErrorCode.notInitialized);
@@ -75,6 +78,18 @@ class CgmSdk {
     SdkTuning.bindMinBatteryMv = config.minBatteryMv;
     final c = _Core(config);
     final mobile = Platform.isAndroid || Platform.isIOS;
+    // iOS CoreBluetooth state restoration — must run before the first central
+    // manager use so background wakes can resume the sensor link.
+    if (mobile) {
+      try {
+        await FlutterBluePlus.setOptions(
+          showPowerAlert: false,
+          restoreState: Platform.isIOS,
+        );
+      } catch (e) {
+        debugPrint('[CgmSdk] setOptions: $e');
+      }
+    }
     try {
       c.db = database ?? CgmDatabase.encrypted(keyStore: c.keyStore);
       await c.db.customSelect('SELECT 1').get();
@@ -326,6 +341,45 @@ class CgmSdk {
     }
     c.checkAdapterOn();
     await c.exclusive(c.connectNow);
+  }
+
+  /// Keep BLE collection + Android foreground service running while the app is
+  /// backgrounded or the screen is off. Safe no-op when nothing is worn.
+  /// Call on app pause / resume and after cold start once a wear session exists.
+  ///
+  /// Uses [GlucoseCollectionRunner.nudgeNow] so a pending 30–60s reconnect
+  /// backoff is cancelled and the link is restored immediately when possible.
+  static Future<void> ensureCollectionRunning() async {
+    final c = _c;
+    if (c == null) return;
+    try {
+      if (await c.wearRepo.currentWearSnapshot() == null) return;
+      await c.runner.nudgeNow();
+      c.refreshConnection();
+    } catch (e) {
+      c.log('ensureCollectionRunning: $e');
+    }
+  }
+
+  /// True when the phone Bluetooth adapter is on (or unknown/not mobile).
+  static bool get isBluetoothAdapterOn {
+    final c = _c;
+    if (c == null) return true;
+    return c.adapter?.isOnNow ?? true;
+  }
+
+  /// Stream of Bluetooth adapter on/off (mobile only).
+  static Stream<bool>? get bluetoothAdapterChanges => _c?.adapter?.onChanges;
+
+  /// Re-check adapter after app resume (iOS may miss control-center events).
+  static Future<void> syncBluetoothAdapterState() async {
+    final c = _c;
+    if (c == null) return;
+    try {
+      await c.runner.syncAdapterState();
+    } catch (e) {
+      c.log('syncBluetoothAdapterState: $e');
+    }
   }
 
   /// Manual disconnect: stop collecting and disconnect the link, do not wear the record without moving; adjust again [connect] or restart App will automatically recover。

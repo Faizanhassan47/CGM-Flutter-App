@@ -6,13 +6,16 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'core/constants/app_config.dart';
 import 'core/constants/app_routes.dart';
 // API path catalog: core/constants/api_routes.dart (used by ApiService).
 import 'core/theme/app_theme.dart';
 import 'core/utils/app_error_report.dart';
+import 'core/utils/app_navigation.dart';
 import 'core/widgets/app_loading.dart';
+import 'core/widgets/component_unavailable.dart';
 import 'features/auth/presentation/email_verification_screen.dart';
 import 'features/auth/presentation/forgot_password_screen.dart';
 import 'features/auth/presentation/login_screen.dart';
@@ -42,12 +45,16 @@ import 'screens/wellness/wellness_history_screen.dart';
 import 'screens/wellness/wellness_screen.dart';
 import 'services/api_service.dart';
 import 'services/app_update_service.dart';
+import 'services/bluetooth_connection_guard.dart';
 import 'services/notification_service.dart';
 import 'state/app_controller.dart';
 
 Future<void> main() async {
   runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
+    // Required so Android FGS can talk to the main isolate after the app
+    // is backgrounded / relaunched for continuous BLE glucose collection.
+    FlutterForegroundTask.initCommunicationPort();
 
     FlutterError.onError = (FlutterErrorDetails details) {
       if (kDebugMode) {
@@ -61,21 +68,12 @@ Future<void> main() async {
       return true;
     };
 
-    // Patient-facing fallback — never dump stack traces in production UI.
+    // Patient-facing fallback — Reload routes back to Home.
     ErrorWidget.builder = (FlutterErrorDetails details) {
       reportAppError('Widget Build', details.exception, details.stack);
       return const Directionality(
         textDirection: TextDirection.ltr,
-        child: Center(
-          child: Padding(
-            padding: EdgeInsets.all(16),
-            child: Text(
-              'This component is temporarily unavailable.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.grey, fontSize: 14),
-            ),
-          ),
-        ),
+        child: ComponentUnavailableView(),
       );
     };
 
@@ -190,12 +188,40 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      // Foreground again — allow global BT dialog; sync adapter.
+      BluetoothConnectionGuard.instance.setAppForeground(true);
       // Wall-clock warmup + offline upload queue continue while app is closed.
       unawaited(() async {
         try {
           await controller.onAppResumed();
         } catch (error, stack) {
           reportAppError('AppController.onAppResumed', error, stack);
+        }
+      }());
+      return;
+    }
+    // Screen lock often hits inactive first — keep FGS/BLE alive without
+    // treating inactive as "background" for the BT-off dialog (system sheets).
+    if (state == AppLifecycleState.inactive) {
+      unawaited(() async {
+        try {
+          await controller.ensureBleBackgroundCollection();
+        } catch (error, stack) {
+          reportAppError('AppController.bleBackground.inactive', error, stack);
+        }
+      }());
+      return;
+    }
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      BluetoothConnectionGuard.instance.setAppForeground(false);
+      // Keep BLE + foreground service alive when the user leaves the UI.
+      unawaited(() async {
+        try {
+          await controller.ensureBleBackgroundCollection();
+        } catch (error, stack) {
+          reportAppError('AppController.bleBackground', error, stack);
         }
       }());
     }
@@ -306,6 +332,7 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Circle',
+      navigatorKey: AppNavigation.navigatorKey,
       debugShowCheckedModeBanner: false,
       theme: AppTheme.themeData.copyWith(
         // Fade-only transitions are cheaper than slide+fade on weak GPUs.

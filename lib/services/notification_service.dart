@@ -9,6 +9,7 @@ import 'package:timezone/data/latest.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 import '../core/utils/app_error_report.dart';
 import 'api_service.dart';
+import 'bluetooth_connection_guard.dart';
 import 'wellness_notification_actions.dart';
 import 'wellness_reminder_log.dart';
 
@@ -19,14 +20,22 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   debugPrint('[FCM] background: ${message.messageId} data=${message.data}');
 }
 
-/// Foreground + background entry for meal/water notification actions.
+/// Foreground + background entry for meal/water + Bluetooth notification actions.
 @pragma('vm:entry-point')
 void wellnessNotificationAction(NotificationResponse response) {
   debugPrint(
-    '[Notifications] wellness action id=${response.id} '
+    '[Notifications] action id=${response.id} '
     'action=${response.actionId} input=${response.input} '
     'payload=${response.payload}',
   );
+  final action = response.actionId ?? '';
+  final payload = (response.payload ?? '').toLowerCase();
+  if (action == bluetoothEnableAction ||
+      payload == bluetoothDisabledPayload ||
+      payload.startsWith('bluetooth:')) {
+    unawaited(handleBluetoothNotificationAction(response));
+    return;
+  }
   // Keep isolate alive long enough to POST / queue water.
   unawaited(handleWellnessNotificationAction(response));
 }
@@ -111,10 +120,13 @@ class NotificationService {
 
   static const String urgentChannelId = 'cgm_urgent_channel';
   static const String wellnessChannelId = 'wellness_reminders_channel_v2';
+  static const String bluetoothChannelId = 'cgm_bluetooth_guard_channel';
   static const String waterCategoryId = 'wellness_water_log_v1';
   static const String mealCategoryId = 'wellness_meal_v1';
+  static const String bluetoothCategoryId = 'cgm_bluetooth_enable_v1';
   static const int wellnessIdStart = 200000;
   static const int sensorReadyNotificationId = 190001;
+  static const int bluetoothInterruptedNotificationId = 190010;
 
   bool _initialized = false;
   bool _listenersBound = false;
@@ -216,6 +228,18 @@ class NotificationService {
           ],
         ),
         DarwinNotificationCategory(mealCategoryId),
+        DarwinNotificationCategory(
+          bluetoothCategoryId,
+          actions: <DarwinNotificationAction>[
+            DarwinNotificationAction.plain(
+              bluetoothEnableAction,
+              'Enable Bluetooth',
+              options: <DarwinNotificationActionOption>{
+                DarwinNotificationActionOption.foreground,
+              },
+            ),
+          ],
+        ),
       ],
     );
     final initSettings = InitializationSettings(
@@ -252,6 +276,18 @@ class NotificationService {
           importance: Importance.high,
           playSound: true,
           enableVibration: true,
+        ),
+      );
+      await androidPlugin?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          bluetoothChannelId,
+          'Bluetooth connection',
+          description:
+              'Alerts when Bluetooth is off and live glucose monitoring is interrupted',
+          importance: Importance.max,
+          playSound: true,
+          enableVibration: true,
+          showBadge: true,
         ),
       );
     }
@@ -651,6 +687,73 @@ class NotificationService {
 
   Future<void> cancelSensorReadyNotification() async {
     await _localNotifications.cancel(id: sensorReadyNotificationId);
+  }
+
+  /// Local-only alert when phone Bluetooth is turned off during CGM monitoring.
+  Future<void> showBluetoothInterruptedNotification() async {
+    if (!_initialized) await initialize();
+    if (!kIsWeb && Platform.isAndroid) {
+      final androidPlugin = _localNotifications
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >();
+      await androidPlugin?.requestNotificationsPermission();
+      await androidPlugin?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          bluetoothChannelId,
+          'Bluetooth connection',
+          description:
+              'Alerts when Bluetooth is off and live glucose monitoring is interrupted',
+          importance: Importance.max,
+          playSound: true,
+          enableVibration: true,
+          showBadge: true,
+        ),
+      );
+    }
+    debugPrint('[Notifications] posting Bluetooth interrupted alert');
+    await _localNotifications.show(
+      id: bluetoothInterruptedNotificationId,
+      title: 'Glucose monitoring interrupted',
+      body:
+          'Bluetooth is disabled. Your sensor cannot transmit live glucose '
+          'readings. Please enable Bluetooth to resume monitoring.',
+      notificationDetails: NotificationDetails(
+        android: AndroidNotificationDetails(
+          bluetoothChannelId,
+          'Bluetooth connection',
+          channelDescription:
+              'Alerts when Bluetooth is off and live glucose monitoring is interrupted',
+          importance: Importance.max,
+          priority: Priority.max,
+          playSound: true,
+          enableVibration: true,
+          visibility: NotificationVisibility.public,
+          category: AndroidNotificationCategory.alarm,
+          ticker: 'Glucose monitoring interrupted — enable Bluetooth',
+          actions: const <AndroidNotificationAction>[
+            AndroidNotificationAction(
+              bluetoothEnableAction,
+              'Enable Bluetooth',
+              showsUserInterface: true,
+              cancelNotification: true,
+            ),
+          ],
+        ),
+        iOS: const DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+          categoryIdentifier: bluetoothCategoryId,
+          interruptionLevel: InterruptionLevel.timeSensitive,
+        ),
+      ),
+      payload: bluetoothDisabledPayload,
+    );
+  }
+
+  Future<void> cancelBluetoothInterruptedNotification() async {
+    await _localNotifications.cancel(id: bluetoothInterruptedNotificationId);
   }
 
   Future<void> debugPendingNotifications() async {

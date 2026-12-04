@@ -3,6 +3,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:cgm_sdk/cgm_sdk.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/ui_perf.dart';
+import '../../services/sensor_unpair_guard.dart';
 import '../../state/app_controller.dart';
 import '../../core/widgets/pill_button.dart';
 import 'system_self_check.dart';
@@ -90,6 +91,9 @@ class _DeviceSetupScreenState extends State<DeviceSetupScreen>
       return;
     }
     if (connecting) return;
+
+    final ok = await SensorUnpairGuard.instance.showActivationDisclaimer(context);
+    if (!ok || !mounted) return;
 
     _setConnecting(true);
     try {
@@ -704,6 +708,8 @@ class _DeviceSetupScreenState extends State<DeviceSetupScreen>
 
   Future<void> _connectToDevice(ScanDevice device) async {
     if (connecting) return;
+    final ok = await SensorUnpairGuard.instance.showActivationDisclaimer(context);
+    if (!ok || !mounted) return;
     final dev = device.deviceId
         .replaceAll(':', '')
         .replaceAll('-', '')

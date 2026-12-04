@@ -1,4 +1,6 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'dart:async';
+
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/device_time.dart';
@@ -24,7 +26,8 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
   @override
   void initState() {
     super.initState();
-    widget.controller.loadUserProfile();
+    // Allowed "me" refresh + family load.
+    unawaited(widget.controller.refreshMe());
     widget.controller.loadFamily();
   }
 

@@ -108,49 +108,13 @@ class _WaterRemindersScreenState extends State<WaterRemindersScreen> {
   }
 
   Future<void> _customInterval() async {
-    final controller = TextEditingController(
-      text: '${settings['waterIntervalMinutes'] ?? 120}',
-    );
-    String? error;
     final value = await showDialog<int>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('Custom reminder interval'),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            keyboardType: TextInputType.number,
-            decoration: InputDecoration(
-              labelText: 'Minutes',
-              hintText: '5—720 minutes',
-              suffixText: 'min',
-              errorText: error,
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final parsed = int.tryParse(controller.text.trim());
-                if (parsed == null || parsed < 5 || parsed > 720) {
-                  setDialogState(
-                    () => error = 'Enter a whole number from 5 to 720.',
-                  );
-                  return;
-                }
-                Navigator.pop(dialogContext, parsed);
-              },
-              child: const Text('Use interval'),
-            ),
-          ],
-        ),
+      builder: (dialogContext) => _CustomIntervalDialog(
+        initialMinutes:
+            int.tryParse('${settings['waterIntervalMinutes'] ?? 120}') ?? 120,
       ),
     );
-    controller.dispose();
     if (value != null && mounted) {
       setState(() => settings['waterIntervalMinutes'] = value);
     }
@@ -383,4 +347,69 @@ class _WaterRemindersScreenState extends State<WaterRemindersScreen> {
       ],
     ),
   );
+}
+
+/// Owns its [TextEditingController] so Cancel cannot dispose it while the
+/// dialog route is still animating closed (that crash showed "unavailable").
+class _CustomIntervalDialog extends StatefulWidget {
+  const _CustomIntervalDialog({required this.initialMinutes});
+  final int initialMinutes;
+
+  @override
+  State<_CustomIntervalDialog> createState() => _CustomIntervalDialogState();
+}
+
+class _CustomIntervalDialogState extends State<_CustomIntervalDialog> {
+  late final TextEditingController _controller;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: '${widget.initialMinutes}');
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final parsed = int.tryParse(_controller.text.trim());
+    if (parsed == null || parsed < 5 || parsed > 720) {
+      setState(() => _error = 'Enter a whole number from 5 to 720.');
+      return;
+    }
+    Navigator.pop(context, parsed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Custom reminder interval'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        keyboardType: TextInputType.number,
+        onSubmitted: (_) => _submit(),
+        decoration: InputDecoration(
+          labelText: 'Minutes',
+          hintText: '5—720 minutes',
+          suffixText: 'min',
+          errorText: _error,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: const Text('Use interval'),
+        ),
+      ],
+    );
+  }
 }

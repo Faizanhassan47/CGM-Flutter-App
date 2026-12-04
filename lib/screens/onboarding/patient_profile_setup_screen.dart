@@ -42,6 +42,9 @@ class _PatientProfileSetupScreenState extends State<PatientProfileSetupScreen> {
     criticalAlerts = widget.controller.criticalAlerts;
 
     widget.controller.addListener(_onControllerChanged);
+    // Allowed "me" refresh: setup screen may need the latest profile.
+    // ignore: discarded_futures
+    widget.controller.refreshMe();
   }
 
   void _onControllerChanged() {

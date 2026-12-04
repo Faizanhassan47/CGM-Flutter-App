@@ -54,9 +54,9 @@ class FlutterForegroundServiceController
 
   @override
   Future<void> ensureRunning({
-    String title = 'Blood glucose monitoring in progress',
+    String title = 'Circle CGM monitoring',
     String text =
-        'Continuously receiving and uploading blood glucose data in the background',
+        'Sensor connected — glucose continues while the screen is locked',
   }) async {
     if (!_supported) return;
     try {

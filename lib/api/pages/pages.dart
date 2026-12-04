@@ -13,6 +13,7 @@ export 'home.dart';
 export 'linked_device.dart';
 export 'login.dart';
 export 'meal_reminders.dart';
+export 'me.dart';
 export 'notification_preferences.dart';
 export 'patient_profile_setup.dart';
 export 'personal_info.dart';

@@ -94,4 +94,25 @@ class SensorSessionStore {
     if (status == 'active' || status == 'ended') return false;
     return remaining(session) > Duration.zero;
   }
+
+  /// Normalize BLE MAC / serial for matching CGMDevices rows.
+  static String normalizeBleKey(String? raw) {
+    if (raw == null || raw.isEmpty) return '';
+    return raw.replaceAll(RegExp(r'[^a-fA-F0-9]'), '').toUpperCase();
+  }
+
+  /// True when [session] sensor_id matches a stored device BLE/serial.
+  static bool matchesDeviceBle(
+    Map<String, dynamic>? session,
+    Map<String, dynamic>? device,
+  ) {
+    if (session == null || device == null) return false;
+    final sessionKey = normalizeBleKey(
+      '${session['sensorId'] ?? session['sensor_id'] ?? ''}',
+    );
+    if (sessionKey.isEmpty) return false;
+    final serial = normalizeBleKey('${device['serialNumber'] ?? ''}');
+    final ble = normalizeBleKey('${device['bleDeviceName'] ?? ''}');
+    return sessionKey == serial || sessionKey == ble;
+  }
 }

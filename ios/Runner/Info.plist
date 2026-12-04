@@ -67,12 +67,14 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Requires Bluetooth to connect to your blood glucose monitor to read blood glucose data</string>
+	<string>Requires Bluetooth to connect to your blood glucose monitor and continue reading glucose while the app is in the background or the screen is locked.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>Requires Bluetooth to connect to your blood glucose monitor to read blood glucose data</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>remote-notification</string>
+		<string>processing</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>The camera is used to scan the CGM sensor QR code.</string>

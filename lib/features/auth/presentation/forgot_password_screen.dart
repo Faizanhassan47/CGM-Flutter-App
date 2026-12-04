@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../../core/constants/app_routes.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../state/app_controller.dart';
 import '../../../core/widgets/custom_text_field.dart';
@@ -205,7 +206,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
       );
       if (!mounted) return;
 
-      // Show success dialog
+      // Show success dialog — only close the dialog here; navigate once after.
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
@@ -256,10 +257,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                     shape: RoundedRectangleBorder(borderRadius: AppRadii.r28),
                     padding: const EdgeInsets.symmetric(vertical: 14),
                   ),
-                  onPressed: () {
-                    Navigator.of(ctx).pop();
-                    Navigator.of(context).pop(_emailController.text.trim());
-                  },
+                  onPressed: () => Navigator.of(ctx).pop(),
                   child: const Text(
                     'Sign In Now',
                     style: TextStyle(
@@ -275,9 +273,8 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
         ),
       );
 
-      if (mounted) {
-        Navigator.of(context).pop(_emailController.text.trim());
-      }
+      if (!mounted) return;
+      _returnToLogin(email);
     } catch (e) {
       if (mounted) {
         setState(
@@ -287,6 +284,20 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  /// Return to login once. Avoid a second pop — that removed Login (home)
+  /// and left a blank/dark screen.
+  void _returnToLogin(String email) {
+    final nav = Navigator.of(context);
+    if (nav.canPop()) {
+      nav.pop(email);
+      return;
+    }
+    nav.pushNamedAndRemoveUntil(
+      AppRoutes.login,
+      (route) => false,
+    );
   }
 
   void _onBackTapped() {
@@ -641,7 +652,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
         CustomUnderlineField(
           controller: _passwordController,
           label: 'New Password',
-          hintText: 'Enter new password (min. 6 chars)',
+          hintText: 'Enter new password (min. 8 chars)',
           prefixIcon: Icons.lock_outline_rounded,
           obscureText: _obscurePassword,
           suffixIcon: IconButton(

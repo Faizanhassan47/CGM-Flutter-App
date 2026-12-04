@@ -112,13 +112,13 @@ class _AlertsScreenState extends State<AlertsScreen> {
               );
             }
 
+            // Bottom sheets zero out MediaQuery.padding, so SafeArea alone
+            // often fails — use viewPadding for the system nav/gesture bar.
+            final bottomInset =
+                MediaQuery.viewPaddingOf(sheetContext).bottom +
+                MediaQuery.viewInsetsOf(sheetContext).bottom;
             return Padding(
-              padding: EdgeInsets.fromLTRB(
-                20,
-                16,
-                20,
-                MediaQuery.viewInsetsOf(sheetContext).bottom + 24,
-              ),
+              padding: EdgeInsets.fromLTRB(20, 16, 20, bottomInset + 20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,

@@ -61,8 +61,9 @@ class _PrivacySecurityModalState extends State<PrivacySecurityModal> {
   @override
   void initState() {
     super.initState();
+    // Use cached "me" — do not hit GET /api/Profile from this dialog.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(widget.controller.loadUserProfile());
+      unawaited(widget.controller.hydrateMeFromLocal());
     });
   }
 
@@ -206,12 +207,16 @@ class _PrivacySecurityModalState extends State<PrivacySecurityModal> {
       listenable: widget.controller,
       builder: (context, _) {
         final requiresCurrent = widget.controller.hasPassword;
+        // Bottom sheets zero out MediaQuery.padding — use viewPadding for
+        // the phone nav/gesture bar, plus viewInsets for the keyboard.
+        final bottomInset = MediaQuery.viewPaddingOf(context).bottom +
+            MediaQuery.viewInsetsOf(context).bottom;
         return Padding(
           padding: EdgeInsets.only(
             left: 24,
             right: 24,
             top: 24,
-            bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+            bottom: bottomInset + 20,
           ),
           child: SingleChildScrollView(
             child: Column(

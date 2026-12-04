@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/theme/app_theme.dart';
 import '../core/utils/app_error_report.dart';
+import '../core/utils/app_navigation.dart';
 import '../core/widgets/module_error_boundary.dart';
 import '../state/app_controller.dart';
 import 'history/history_screen.dart';
@@ -51,6 +52,17 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
     super.initState();
     _pillWidths = [for (final tab in _tabs) _widthForLabel(tab.label)];
     _pillController = AnimationController.unbounded(vsync: this, value: 0);
+    // Error "Reload" lands on Home tab (see ComponentUnavailableView).
+    AppNavigation.goToMainTab = (tabIndex) {
+      if (!mounted) return;
+      final target = tabIndex.clamp(0, _tabs.length - 1);
+      _tabCache.remove(target);
+      if (target == 0) {
+        // Drop broken pushed routes' sibling tabs so Home remounts clean.
+        _tabCache.clear();
+      }
+      _selectTab(target, animate: false);
+    };
     // Build other tabs offstage after Home settles so the first tap isn\'t cold.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_warmInactiveTabs());
@@ -75,6 +87,7 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
 
   @override
   void dispose() {
+    AppNavigation.goToMainTab = null;
     _pillController.dispose();
     _activeTab.dispose();
     super.dispose();
@@ -101,13 +114,8 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
       setState(() {});
       HapticFeedback.selectionClick();
       _lastHaptic = target;
-      // Refresh avatar/name when opening Profile (DB key → API image proxy).
-      if (target == 3) {
-        unawaitedIsolated(
-          'MainShell.profileTab',
-          widget.controller.loadUserProfile,
-        );
-      }
+      // Profile tab uses local "me" cache. Network refresh happens inside
+      // ProfileScreen / FamilyCircle only (not on every tab switch).
     }
     if (animate) {
       _pillController.animateTo(

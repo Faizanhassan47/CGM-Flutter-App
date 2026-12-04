@@ -1,5 +1,4 @@
-﻿import 'dart:async';
-import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cgm_sdk/cgm_sdk.dart';
@@ -16,6 +15,9 @@ import '../features/auth/data/google_auth_service.dart';
 import '../services/notification_service.dart';
 import '../services/realtime_hub_service.dart';
 import '../features/home/data/sensor_session_store.dart';
+import '../services/bluetooth_connection_guard.dart';
+import '../services/glucose_upload_queue_store.dart';
+import '../services/me_store.dart';
 import '../services/wellness_offline_store.dart';
 import '../services/wellness_reminder_log.dart';
 
@@ -67,7 +69,27 @@ class AppController extends ChangeNotifier {
 
   /// Keep Home/Profile showing Connected while the SDK briefly tears down BLE
   /// for reconnect/backfill (typical flaps are under a few seconds).
-  static const _connectionHold = Duration(seconds: 15);
+  /// Longer after app reopen so the last reading stays visible while BLE returns.
+  static const _connectionHold = Duration(seconds: 45);
+
+  /// True when this account has a paired wear/device (even if BLE is catching up).
+  bool get hasPairedSensor =>
+      wear != null || _binding != null || activeDevice != null;
+
+  /// BLE is live right now.
+  bool get isBleConnected =>
+      connection == CgmConnectionState.connected;
+
+  /// Phone Bluetooth adapter (Connection Guard). False when user disabled BT.
+  bool bluetoothAdapterOn = true;
+
+  /// Live monitoring paused because phone Bluetooth is off.
+  bool get isBluetoothMonitoringInterrupted =>
+      BluetoothConnectionGuard.instance.isMonitoringInterrupted;
+
+  /// Show the red "not connected" error only when there is no paired sensor.
+  /// Reconnecting after reopen must not clear the last reading or scare the user.
+  bool get showSensorDisconnectedError => !hasPairedSensor;
 
   DeviceStatus? deviceStatus;
   WearInfo? wear;
@@ -76,13 +98,15 @@ class AppController extends ChangeNotifier {
   DateTime? lastLiveAt;
 
   /// Home "Your glucose" card: update at most every [_homeLiveDisplayInterval]
-  /// unless the user taps reload ([refreshLiveGlucose] forces an update).
+  /// unless the user taps reload / pull-to-refresh ([refreshLiveGlucose] forces).
   /// [latest] still tracks every BLE minute for alerts, upload, and history.
   static const _homeLiveDisplayInterval = Duration(minutes: 5);
   GlucoseSample? _homeDisplayedSample;
   DateTime? _homeDisplayedAt;
+  Timer? _homeDisplayTimer;
 
-  /// Sample shown on the Home live reading card (5â€‘min cadence or reload).
+  /// Sample shown on the Home live reading card (5‑min cadence or reload).
+  /// Does not fall through to minute-by-minute [latest] after the first paint.
   GlucoseSample? get homeDisplayedLatest =>
       _homeDisplayedSample ?? latest;
 
@@ -91,12 +115,13 @@ class AppController extends ChangeNotifier {
     _homeDisplayedAt = null;
   }
 
-  /// Publishes a value to the Home live card. [force] bypasses the 5â€‘min gate
-  /// (used by manual reload / instant 0xD4 pull). Returns true if UI changed.
+  /// Publishes a value to the Home live card. [force] bypasses the 5‑min gate
+  /// (used by refresh icon / pull-to-refresh instant 0xD4 pull).
   bool _maybeUpdateHomeDisplay(GlucoseSample sample, {bool force = false}) {
     if (sample.value == null) return false;
     final now = DateTime.now();
     if (!force &&
+        _homeDisplayedSample != null &&
         _homeDisplayedAt != null &&
         now.difference(_homeDisplayedAt!) < _homeLiveDisplayInterval) {
       return false;
@@ -104,6 +129,18 @@ class AppController extends ChangeNotifier {
     _homeDisplayedSample = sample;
     _homeDisplayedAt = now;
     return true;
+  }
+
+  /// Promote the newest BLE sample onto the Home card when the 5‑min window
+  /// has elapsed (so the card advances even between refresh taps).
+  void _ensureHomeDisplayTimer() {
+    _homeDisplayTimer ??= Timer.periodic(const Duration(minutes: 1), (_) {
+      final sample = latest;
+      if (sample?.value == null) return;
+      if (_maybeUpdateHomeDisplay(sample!)) {
+        _bumpTelemetry();
+      }
+    });
   }
 
   List<GlucoseSample> history = [];
@@ -236,6 +273,72 @@ class AppController extends ChangeNotifier {
     return status == 'active' || status == 'ended';
   }
 
+  /// Normalize BLE MAC / serial so `E2:78:E7:BD:06:93` == `E278E7BD0693`.
+  static String normalizeBleKey(String? raw) {
+    if (raw == null || raw.isEmpty) return '';
+    return raw.replaceAll(RegExp(r'[^a-fA-F0-9]'), '').toUpperCase();
+  }
+
+  /// BLE/serial already stored in CGMDevices long enough that Home must not
+  /// show the first-wear cooldown (reconnect / login with known hardware).
+  bool get knownBleSkipsWarmup {
+    final device = activeDevice;
+    if (device == null) return false;
+    if (device['isKnownDevice'] == true ||
+        '${device['isKnownDevice']}'.toLowerCase() == 'true') {
+      return true;
+    }
+    final created = DeviceTime.parseApi(device['createdAt'] ?? device['CreatedAt']);
+    if (created != null &&
+        !DateTime.now().isBefore(created.add(_configuredWarmup))) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Sensor has been worn longer than the 2h warm-up window (e.g. day 11 of 14).
+  /// Prevents Home from inventing a countdown when session API is slow/missing.
+  bool get pastWarmupBySensorAge {
+    final started = sensorLifeStartedAt;
+    if (started != null &&
+        !DateTime.now().isBefore(started.add(_configuredWarmup))) {
+      return true;
+    }
+    // Life already consumed (e.g. "10 days left") ⇒ not a fresh 2h warm-up.
+    final left = deviceStatus?.remainingDays;
+    if (left != null && left < sensorLifeDays) return true;
+    if (sensorLifeRemainingDays < sensorLifeDays) return true;
+
+    // Local wear.activatedAt can reset on reconnect; infer age from 14‑day expiry.
+    final w = wear;
+    if (w != null) {
+      final lifeLeft = w.expiresAt.difference(DateTime.now());
+      final pastWarmupSlice =
+          Duration(days: sensorLifeDays) - _configuredWarmup;
+      if (lifeLeft < pastWarmupSlice) return true;
+    }
+
+    // API sensor row StartedAt / ActivatedAt when device row is not loaded yet.
+    final s = activeSensor;
+    if (s != null) {
+      final apiStart = DeviceTime.parseApi(
+        s['startedAt'] ??
+            s['StartedAt'] ??
+            s['activatedAt'] ??
+            s['ActivatedAt'],
+      );
+      if (apiStart != null &&
+          !DateTime.now().isBefore(apiStart.add(_configuredWarmup))) {
+        return true;
+      }
+      final st = '${s['status'] ?? s['Status'] ?? ''}'.toLowerCase();
+      if (st == 'active' || st == 'stopped' || st == 'expired') return true;
+    }
+    return false;
+  }
+
+  bool get _pastWarmupBySensorAge => pastWarmupBySensorAge;
+
   /// Absolute warm-up deadline (may be in the past).
   ///
   /// When [sensor_sessions] is already `active` (reused serial / skipWarmup),
@@ -266,10 +369,11 @@ class AppController extends ChangeNotifier {
     final sdkEnd = _sdkWarmupDeadline;
     final sampleWarming = latest?.warmup == true;
     final hwWarming = (deviceStatus?.warmupRemainingMin ?? 0) > 0;
-    final trustSdkClock = sampleWarming ||
-        hwWarming ||
-        sessionStatus == 'warming_up' ||
-        sessionStatus.isEmpty;
+    final trustSdkClock = !_pastWarmupBySensorAge &&
+        (sampleWarming ||
+            hwWarming ||
+            sessionStatus == 'warming_up' ||
+            sessionStatus.isEmpty);
     if (sdkEnd != null &&
         trustSdkClock &&
         DateTime.now().isBefore(sdkEnd)) {
@@ -277,6 +381,7 @@ class AppController extends ChangeNotifier {
     }
 
     if (candidates.isEmpty) {
+      if (_pastWarmupBySensorAge) return null;
       final started = sensorLifeStartedAt;
       if (started == null) return null;
       if (!trustSdkClock && !sampleWarming) return _cachedWarmupEndsAt;
@@ -290,6 +395,10 @@ class AppController extends ChangeNotifier {
   bool get isSensorWarming {
     // DB session already active — Home must not stay on warm-up UI.
     if (_sessionAlreadyActive) return false;
+    // Known BLE already in CGMDevices — no Home cooldown on reconnect.
+    if (knownBleSkipsWarmup) return false;
+    // Day-11 (etc.) sensors: never show 2h countdown just because session API lagged.
+    if (_pastWarmupBySensorAge) return false;
 
     final end = sensorWarmupEndAt;
     if (end != null && DateTime.now().isBefore(end)) return true;
@@ -312,6 +421,11 @@ class AppController extends ChangeNotifier {
   bool get isAwaitingSensorReady {
     // Never "await ready" while the device/SDK warm-up clock is still running.
     if (isSensorWarming) return false;
+    if (_sessionAlreadyActive ||
+        _pastWarmupBySensorAge ||
+        knownBleSkipsWarmup) {
+      return false;
+    }
 
     final status = '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
     if (status == 'active' || status == 'ended') return false;
@@ -326,8 +440,8 @@ class AppController extends ChangeNotifier {
     final end = _cachedWarmupEndsAt ?? _sdkWarmupDeadline;
     if (end == null) return false;
     if (DateTime.now().isBefore(end)) return false;
-    // Only wait for BLE ready when SDK no longer flags warmup.
-    return latest?.warmup != true;
+    // Only wait when SDK still flags warmup — null latest must not block forever.
+    return latest?.warmup == true;
   }
 
   /// Hide live glucose / alerts / uploads until warm-up is fully complete.
@@ -487,10 +601,14 @@ class AppController extends ChangeNotifier {
       }
       return;
     }
-    // Backend may briefly stop flagging warmup; keep timer while end is future.
-    if (!inWarmup &&
-        _cachedWarmupEndsAt == null &&
-        prefs.getString(_warmupEndsKey) == null) {
+    // Active / aged sensors must never keep a future local countdown.
+    if (!inWarmup || pastWarmupBySensorAge || status == 'active') {
+      final hadWarmup = prefs.getString(_warmupEndsKey) != null;
+      await _clearWarmupPrefs(prefs, cancelNotification: true);
+      _cachedWarmupEndsAt = null;
+      if (hadWarmup) {
+        debugPrint('[Warmup] cleared — sensor not in warm-up (status=$status)');
+      }
       return;
     }
     final endIso = end.toUtc().toIso8601String();
@@ -518,6 +636,27 @@ class AppController extends ChangeNotifier {
     if (prefs.getBool(_warmupReadyNotifiedKey) == true) return;
     await prefs.setBool(_warmupReadyNotifiedKey, true);
     await NotificationService.instance.showSensorReadyNotification();
+  }
+
+  /// Drop leftover 2h prefs when the worn sensor is already past warm-up age.
+  Future<void> _clearStaleWarmupPrefsIfPastAge() async {
+    if (!_pastWarmupBySensorAge) return;
+    final prefs = await SharedPreferences.getInstance();
+    final had = prefs.getString(_warmupEndsKey) != null ||
+        _cachedWarmupEndsAt != null;
+    if (!had && _sessionAlreadyActive) return;
+    await _clearWarmupPrefs(prefs, cancelNotification: true);
+    _cachedWarmupEndsAt = null;
+    _cachedWarmupSerial = null;
+    _cachedWarmupAccount = null;
+    if (had) {
+      debugPrint(
+        '[Warmup] cleared stale countdown — sensor already past '
+        '${AppConfig.sensorWarmupMinutes}min window '
+        '(lifeStart=$sensorLifeStartedAt)',
+      );
+      _bumpTelemetry();
+    }
   }
 
   /// Restores wall-clock warmup from prefs.
@@ -548,6 +687,8 @@ class AppController extends ChangeNotifier {
       }
       return;
     }
+    // Prefer not restoring a future timer when device life already proves
+    // warm-up finished (activeDevice may load a moment later and clear it).
     _cachedWarmupEndsAt = end;
     _cachedWarmupSerial = prefs.getString(_warmupSerialKey);
     _cachedWarmupAccount = account.isEmpty ? null : account;
@@ -600,36 +741,48 @@ class AppController extends ChangeNotifier {
   DateTime? _lastLocalAlertAt;
   String? _lastLocalAlertType;
   Timer? _uploadQueueTimer;
+  Timer? _uploadRetryTimer;
   Timer? _familyAlertPollTimer;
   bool _uploadQueueFlushing = false;
   Future<void>? _uploadEnqueueChain;
-  static const _uploadQueueKey = 'glucose_upload_queue_v1';
-  static const _secureStore = kSecureStorage;
+  final GlucoseUploadQueueStore _uploadQueueStore =
+      GlucoseUploadQueueStore.instance;
   static const _liveFreshWindow = Duration(minutes: 10);
 
-  Future<List<Map<String, dynamic>>> _readUploadQueue() async {
-    // Migrate legacy plaintext SharedPreferences queue once.
-    final prefs = await SharedPreferences.getInstance();
-    final legacy = prefs.getString(_uploadQueueKey);
-    if (legacy != null && legacy.isNotEmpty) {
-      await _secureStore.write(key: _uploadQueueKey, value: legacy);
-      await prefs.remove(_uploadQueueKey);
+  Future<List<Map<String, dynamic>>> _readUploadQueue() =>
+      _uploadQueueStore.read();
+
+  Future<void> _writeUploadQueue(List<Map<String, dynamic>> rows) =>
+      _uploadQueueStore.write(rows);
+
+  Future<void> _clearUploadQueue() => _uploadQueueStore.clear();
+
+  /// New data only: wait 5 min, then push **all** pending rows.
+  /// [forceNow] = Home/History refresh (or resume) — flush immediately.
+  void _scheduleBulkUpload({bool forceNow = false}) {
+    if (!authenticated) return;
+    if (forceNow) {
+      _uploadQueueTimer?.cancel();
+      _uploadQueueTimer = null;
+      _uploadRetryTimer?.cancel();
+      _uploadRetryTimer = null;
+      unawaited(flushPendingUploads());
+      return;
     }
-    final raw = await _secureStore.read(key: _uploadQueueKey) ?? '[]';
-    return (jsonDecode(raw) as List)
-        .whereType<Map>()
-        .map((row) => Map<String, dynamic>.from(row))
-        .toList();
+    // Do not reset an already-running 5‑min window for new samples.
+    _uploadQueueTimer ??= Timer(GlucoseUploadQueueStore.bulkInterval, () {
+      _uploadQueueTimer = null;
+      unawaited(flushPendingUploads());
+    });
   }
 
-  Future<void> _writeUploadQueue(List<Map<String, dynamic>> rows) async {
-    await _secureStore.write(key: _uploadQueueKey, value: jsonEncode(rows));
-  }
-
-  Future<void> _clearUploadQueue() async {
-    await _secureStore.delete(key: _uploadQueueKey);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_uploadQueueKey);
+  /// Failed leftovers retry soon — never wait another full 5 min for them.
+  void _scheduleFailedRetry() {
+    if (!authenticated) return;
+    _uploadRetryTimer ??= Timer(GlucoseUploadQueueStore.failRetryInterval, () {
+      _uploadRetryTimer = null;
+      unawaited(flushPendingUploads());
+    });
   }
 
   Future<void> initialize() async {
@@ -660,13 +813,16 @@ class AppController extends ChangeNotifier {
         await _restoreWarmupDeadline(scheduleNotification: false);
       });
 
-      // Tokens + local device binding from secure storage — NO network.
+      // Tokens + local device binding + cached "me" — NO network.
       authenticated = await api.restoreTokensOnly();
       if (authenticated) {
         _binding = await api.storedBinding();
-        // Returning installs without the new cache key: skip profile gate until
-        // the background profile fetch confirms (avoids a multi-second stall).
-        if (_cachedProfileCompleted == null) {
+        final meOk = await hydrateMeFromLocal();
+        if (!meOk) {
+          // Cached me says inactive — force login again.
+          authenticated = false;
+        } else if (_cachedProfileCompleted == null) {
+          // Returning installs without the cache key: skip profile gate.
           profileCompleted = true;
         }
       }
@@ -688,6 +844,7 @@ class AppController extends ChangeNotifier {
 
     if (authenticated) {
       // Soft session check in background — do not await before SDK/UI.
+      // Token-only session check — do NOT hit GET /api/Profile here.
       unawaitedIsolated('AppController.sessionValidate', () async {
         try {
           final ok = await api.restoreSession().timeout(
@@ -699,26 +856,38 @@ class AppController extends ChangeNotifier {
           }
         } on TimeoutException catch (e, stack) {
           reportAppError('AppController.sessionValidate.timeout', e, stack);
-          // Stay signed in offline with stored tokens.
+          // Stay signed in offline with stored tokens + local me cache.
         }
       });
-      unawaitedIsolated('AppController.profile', () async {
-        await loadUserProfile().timeout(const Duration(seconds: 5));
-      });
       unawaitedIsolated('AppController.activeDevice', () async {
-        await loadActiveDeviceAndSensor().timeout(const Duration(seconds: 5));
+        // Do not kill session hydrate on a short timeout — that left Home
+        // without status=active and falsely showed the 2h warm-up countdown.
+        await loadActiveDeviceAndSensor();
+        if (_pastWarmupBySensorAge) {
+          await _clearStaleWarmupPrefsIfPastAge();
+        }
       });
     }
 
     final sdkOk = await runIsolated('AppController.cgmSdk', () async {
-      await CgmSdk.init(
-        config: SdkConfig(
-          logLevel: LogLevel.info,
-          foregroundNotice: 'Circle glucose monitoring is active',
-          minBatteryMv: AppConfig.minBatteryMv,
-          warmupMinutes: AppConfig.sensorWarmupMinutes,
-        ),
-      ).timeout(const Duration(seconds: 12));
+      try {
+        await CgmSdk.init(
+          config: SdkConfig(
+            logLevel: LogLevel.info,
+            foregroundNotice: 'Circle glucose monitoring is active',
+            minBatteryMv: AppConfig.minBatteryMv,
+            warmupMinutes: AppConfig.sensorWarmupMinutes,
+          ),
+        ).timeout(const Duration(seconds: 20));
+      } on TimeoutException catch (e, stack) {
+        // Init often finishes (sets isInitialized) before BLE reconnect ends.
+        // Keep going so Home is not stuck on warm-up / sdkReady=false.
+        reportAppError('AppController.cgmSdk.initTimeout', e, stack);
+        if (!CgmSdk.isInitialized) rethrow;
+        debugPrint(
+          '[AppController] CGM SDK init timed out but core is ready — continuing',
+        );
+      }
       sdkVersion =
           '${await CgmSdk.version()} / ${await CgmSdk.algorithmVersion()}';
       wear = await CgmSdk.currentWear();
@@ -732,19 +901,200 @@ class AppController extends ChangeNotifier {
       }
       _attachSdkStreams();
       sdkReady = true;
+      // Hold Connected UI while BLE re-attaches after cold start / reopen.
+      if (wear != null && connection != CgmConnectionState.connected) {
+        connection = CgmConnectionState.reconnecting;
+      }
+      await restoreLastReadingForHome();
+      if (_pastWarmupBySensorAge) {
+        await _clearStaleWarmupPrefsIfPastAge();
+      }
       _bumpSession();
       _bumpTelemetry();
+      // Pin Android FGS + BLE collection so readings continue after Home/leave app.
+      if (wear != null) {
+        unawaited(ensureBleBackgroundCollection());
+      }
+      unawaited(_startBluetoothConnectionGuard());
     });
     if (sdkOk == null) {
       // Do not put this on [error] — LoginScreen surfaces controller.error
       // and would show a sensor banner before the user even signs in.
-      debugPrint('[AppController] CGM SDK init failed or timed out');
-      sdkReady = false;
+      if (CgmSdk.isInitialized) {
+        debugPrint(
+          '[AppController] CGM SDK post-init failed — recovering with isInitialized',
+        );
+        try {
+          wear ??= await CgmSdk.currentWear();
+          _attachSdkStreams();
+          sdkReady = true;
+          if (wear != null) {
+            connection = CgmConnectionState.reconnecting;
+            unawaited(ensureBleBackgroundCollection());
+          }
+          // Session hydrate may still be in flight — force it so countdown clears.
+          unawaitedIsolated('AppController.recover.activeDevice', () async {
+            await loadActiveDeviceAndSensor();
+            if (pastWarmupBySensorAge || _sessionAlreadyActive) {
+              final prefs = await SharedPreferences.getInstance();
+              await _clearWarmupPrefs(prefs, cancelNotification: true);
+              _cachedWarmupEndsAt = null;
+              _bumpTelemetry();
+            }
+          });
+          unawaited(_startBluetoothConnectionGuard());
+        } catch (e, stack) {
+          reportAppError('AppController.cgmSdk.recover', e, stack);
+          sdkReady = false;
+        }
+      } else {
+        debugPrint('[AppController] CGM SDK init failed or timed out');
+        sdkReady = false;
+      }
       _bumpSession();
+      _bumpTelemetry();
     }
 
     unawaitedIsolated('AppController.history', refreshHistory);
     unawaitedIsolated('AppController.hydrateSecondary', _hydrateSecondary);
+  }
+
+  /// Keeps the sensor linked and the Android foreground service running so
+  /// glucose frames continue while the app is closed / in the background.
+  Future<void> ensureBleBackgroundCollection() async {
+    if (!sdkReady) return;
+    try {
+      if (Platform.isAndroid) {
+        // FGS needs notification permission on Android 13+.
+        final notif = await Permission.notification.status;
+        if (!notif.isGranted) {
+          await Permission.notification.request();
+        }
+        // Doze / OEM killers: ask once to exempt Circle from battery optimization.
+        await _maybeRequestBatteryOptimizationExemption();
+      }
+      // Nudge cancels pending reconnect backoff and restores BLE immediately.
+      await CgmSdk.ensureCollectionRunning();
+      wear = await CgmSdk.currentWear() ?? wear;
+      // Keep last reading on Home until a fresh BLE frame arrives.
+      await restoreLastReadingForHome();
+      _bumpTelemetry();
+    } catch (e, stack) {
+      reportAppError('AppController.ensureBleBackgroundCollection', e, stack);
+    }
+  }
+
+  static const _batteryOptAskedKey = 'cgm_battery_opt_asked_v1';
+
+  /// Prompt Android battery-optimization exemption (Doze / OEM background kill).
+  /// Safe to call often — only shows the system dialog once per install.
+  Future<void> _maybeRequestBatteryOptimizationExemption() async {
+    if (!Platform.isAndroid || !hasPairedSensor) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool(_batteryOptAskedKey) == true) return;
+      final status = await Permission.ignoreBatteryOptimizations.status;
+      if (status.isGranted) {
+        await prefs.setBool(_batteryOptAskedKey, true);
+        return;
+      }
+      await Permission.ignoreBatteryOptimizations.request();
+      await prefs.setBool(_batteryOptAskedKey, true);
+    } catch (e) {
+      debugPrint('[BatteryOpt] request skipped: $e');
+    }
+  }
+
+  /// Watches phone Bluetooth ON/OFF app-wide (not only on Home) and warns locally.
+  Future<void> _startBluetoothConnectionGuard() async {
+    // Local notifications must be ready before the first BT-off event.
+    try {
+      await NotificationService.instance.initialize(apiService: api);
+    } catch (_) {}
+
+    final guard = BluetoothConnectionGuard.instance;
+    guard.shouldMonitor = () {
+      if (!authenticated || !sdkReady) return false;
+      final sessionStatus =
+          '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
+      final sessionLive =
+          sessionStatus == 'warming_up' || sessionStatus == 'active';
+      // Active or warming-up sensor session / bound wear / live BLE link.
+      return sessionLive ||
+          hasPairedSensor ||
+          activeSensor != null ||
+          connection == CgmConnectionState.connected ||
+          connection == CgmConnectionState.reconnecting;
+    };
+    guard.onAdapterChanged = (on) {
+      bluetoothAdapterOn = on;
+      if (!on &&
+          (hasPairedSensor ||
+              connection == CgmConnectionState.connected ||
+              connection == CgmConnectionState.reconnecting)) {
+        // Soft reconnecting UI — do not clear warmup / session.
+        if (connection == CgmConnectionState.connected) {
+          connection = CgmConnectionState.reconnecting;
+        }
+      }
+      _bumpTelemetry();
+      notifyListeners();
+    };
+    guard.onBluetoothRestored = _onBluetoothRestoredByGuard;
+    await guard.start();
+    bluetoothAdapterOn = guard.isBluetoothOn;
+    debugPrint(
+      '[BtGuard] wired shouldMonitor=${guard.shouldMonitor?.call()} '
+      'btOn=${guard.isBluetoothOn} paired=$hasPairedSensor',
+    );
+  }
+
+  /// BT back on: find prior sensor, restore BLE + subscriptions, backfill, sync.
+  /// Warm-up deadline and sensor session are intentionally left untouched.
+  Future<void> _onBluetoothRestoredByGuard() async {
+    if (!sdkReady || !authenticated) return;
+    try {
+      await CgmSdk.syncBluetoothAdapterState();
+      await ensureBleBackgroundCollection();
+      if (hasPairedSensor) {
+        try {
+          await CgmSdk.connect();
+        } catch (e) {
+          debugPrint('[BtGuard] connect after BT on: $e');
+        }
+      }
+      await flushPendingUploads();
+      unawaited(refreshHistory());
+      _bumpTelemetry();
+    } catch (e, stack) {
+      reportAppError('AppController.bluetoothRestored', e, stack);
+    }
+  }
+
+  /// Seeds the Home live card from the newest stored sample (DB / memory)
+  /// without requiring an active BLE link — used after reopen.
+  Future<void> restoreLastReadingForHome() async {
+    if (_homeDisplayedSample?.value != null) return;
+    GlucoseSample? seed = latest;
+    if (seed?.value == null) {
+      try {
+        seed = await CgmSdk.latest();
+      } catch (_) {}
+    }
+    if (seed?.value == null && history.isNotEmpty) {
+      for (var i = history.length - 1; i >= 0; i--) {
+        if (history[i].value != null) {
+          seed = history[i];
+          break;
+        }
+      }
+    }
+    if (seed?.value == null) return;
+    latest ??= seed;
+    // force: true so reopen immediately paints the last known value.
+    if (_maybeUpdateHomeDisplay(seed!, force: true)) {
+      _bumpTelemetry();
+    }
   }
 
   /// Non-critical fetches/services after first UI paint (2GB-friendly startup).
@@ -766,6 +1116,14 @@ class AppController extends ChangeNotifier {
         () => NotificationService.instance.initialize(),
       );
       return;
+    }
+
+    // Ensure Connection Guard is running even if SDK bootstrap finished earlier.
+    if (sdkReady && !BluetoothConnectionGuard.instance.isStarted) {
+      unawaitedIsolated(
+        'BtGuard.start',
+        _startBluetoothConnectionGuard,
+      );
     }
 
     unawaitedIsolated('Family.load', loadFamily);
@@ -910,101 +1268,189 @@ class AppController extends ChangeNotifier {
     return null;
   }
 
-  /// Fix stale in-memory values like `avatars/user_28_….jpg` after hot reload.
+  /// Fix stale in-memory avatar paths from the local me cache (no network).
   void ensureProfilePictureResolved() {
     final raw = profilePictureUrl?.trim();
     if (raw == null || raw.isEmpty) return;
     if (raw.startsWith('http://') || raw.startsWith('https://')) return;
-    if (raw.startsWith('avatars/')) {
-      // Prefer a fresh signed URL from the API over the local proxy.
-      unawaited(loadUserProfile());
+    final resolved = resolveProfilePictureUrl(raw);
+    if (resolved != null && resolved != raw) {
+      profilePictureUrl = resolved;
+      notifyListeners();
     }
   }
 
-  Future<void> loadUserProfile() async {
+  /// Apply cached "me" without hitting the network.
+  /// Returns false when the cached user is marked inactive.
+  Future<bool> hydrateMeFromLocal() async {
+    final data = await MeStore.load();
+    if (data == null || data.isEmpty) return true;
+    if (!MeStore.isActive(data)) return false;
+    await _applyMeData(data, persist: false);
+    return true;
+  }
+
+  /// Network refresh of "me" (GET /api/Profile). Call only from login /
+  /// account create, Patient Profile Setup, Profile, or Family Circle.
+  Future<void> refreshMe() async {
     try {
       final data = await api.getProfile();
-      if (data.isNotEmpty) {
-        fullName = data['fullName']?.toString().trim().isNotEmpty == true
-            ? data['fullName']
-            : fullName;
-        userEmail = data['email']?.toString() ?? userEmail;
-        phoneNumber = data['phoneNumber']?.toString() ?? phoneNumber;
-        dateOfBirth = data['dateOfBirth']?.toString() ?? dateOfBirth;
-        gender = data['gender']?.toString() ?? gender;
-        final pic = data['profilePictureUrl']?.toString().trim();
-        final hasCustom = data['hasCustomProfilePicture'] == true ||
-            _looksLikeUploadedAvatar(pic);
-        hasCustomProfilePicture = hasCustom;
-        authProvider = data['authProvider']?.toString() ?? authProvider;
-        final resolved = (pic != null && pic.isNotEmpty)
-            ? resolveProfilePictureUrl(pic)
-            : null;
-        if (resolved != null) {
-          profilePictureUrl = resolved;
-        } else if (!hasCustom) {
-          // API had no photo — keep / restore Google account photo.
-          await _restoreGooglePhotoIfNeeded();
-        } else {
-          profilePictureUrl = null;
-        }
-        debugPrint(
-          '[Profile] picture custom=$hasCustom url=$profilePictureUrl '
-          'provider=$authProvider',
-        );
-        hasPassword = data['hasPassword'] == true;
-        preferredGlucoseUnit =
-            data['preferredGlucoseUnit']?.toString() ?? preferredGlucoseUnit;
-        language = data['language']?.toString() ?? language;
-        final nextReferral = data['referralCode']?.toString().trim();
-        if (nextReferral != null && nextReferral.isNotEmpty) {
-          referralCode = nextReferral;
-        }
-        emailVerified = data['emailVerified'] == true || emailVerified;
-        final wasComplete = profileCompleted;
-        final nextComplete = data['profileCompleted'] == true;
-        if (wasComplete != nextComplete) {
-          await _persistProfileCompleted(nextComplete);
-          _bumpSession();
-        } else if (nextComplete) {
-          // Keep cache warm even when value unchanged.
-          await _persistProfileCompleted(true);
-        }
-        bedTime = data['bedTime']?.toString() ?? bedTime;
-        wakeTime = data['wakeTime']?.toString() ?? wakeTime;
-        if (data['targetLow'] != null) {
-          targetLow = (data['targetLow'] as num).toDouble();
-        }
-        if (data['targetHigh'] != null) {
-          targetHigh = (data['targetHigh'] as num).toDouble();
-        }
-        if (data['urgentLowThreshold'] != null) {
-          urgentLowThreshold = (data['urgentLowThreshold'] as num).toDouble();
-        }
-        if (data['urgentHighThreshold'] != null) {
-          urgentHighThreshold = (data['urgentHighThreshold'] as num).toDouble();
-        }
-        if (data['nightLowThreshold'] != null) {
-          nightLowThreshold = (data['nightLowThreshold'] as num).toDouble();
-        }
-        if (data['nightHighThreshold'] != null) {
-          nightHighThreshold = (data['nightHighThreshold'] as num).toDouble();
-        }
-        if (data['nightAlertsEnabled'] != null) {
-          nightAlertsEnabled = data['nightAlertsEnabled'] == true;
-        }
-        if (data['pushNotificationsEnabled'] != null) {
-          pushNotifications = data['pushNotificationsEnabled'] == true;
-        }
-        if (data['criticalGlucoseAlertsEnabled'] != null) {
-          criticalAlerts = data['criticalGlucoseAlertsEnabled'] == true;
-        }
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool('pref_push', pushNotifications);
-        await prefs.setBool('pref_critical', criticalAlerts);
-        notifyListeners();
+      if (data.isEmpty) return;
+      if (data['isActive'] == false) {
+        await _forceLogoutInactive();
+        return;
       }
+      await MeStore.save(data);
+      await _applyMeData(data, persist: true);
+    } on ApiException catch (e) {
+      // Backend returns 404 when the user is missing or IsActive=0.
+      if (e.statusCode == 404) {
+        await _forceLogoutInactive();
+        return;
+      }
+      if (e.statusCode == 401) {
+        // Soft refresh handled by Axios; keep local me on transient auth noise.
+        return;
+      }
+      rethrow;
     } catch (_) {}
+  }
+
+  /// Back-compat alias used by Profile / Family / Setup screens.
+  Future<void> loadUserProfile() => refreshMe();
+
+  Future<void> _forceLogoutInactive() async {
+    debugPrint('[Me] user inactive — clearing session');
+    await MeStore.clear();
+    authenticated = false;
+    await _persistProfileCompleted(false);
+    try {
+      await api.logout();
+    } catch (_) {}
+    _bumpSession();
+    notifyListeners();
+  }
+
+  Future<void> _applyMeData(
+    Map<String, dynamic> data, {
+    required bool persist,
+  }) async {
+    fullName = data['fullName']?.toString().trim().isNotEmpty == true
+        ? data['fullName'].toString()
+        : fullName;
+    userEmail = data['email']?.toString() ?? userEmail;
+    phoneNumber = data['phoneNumber']?.toString() ?? phoneNumber;
+    dateOfBirth = data['dateOfBirth']?.toString() ?? dateOfBirth;
+    gender = data['gender']?.toString() ?? gender;
+    final pic = data['profilePictureUrl']?.toString().trim();
+    final hasCustom = data['hasCustomProfilePicture'] == true ||
+        _looksLikeUploadedAvatar(pic);
+    hasCustomProfilePicture = hasCustom;
+    authProvider = data['authProvider']?.toString() ?? authProvider;
+    final resolved =
+        (pic != null && pic.isNotEmpty) ? resolveProfilePictureUrl(pic) : null;
+    if (resolved != null) {
+      profilePictureUrl = resolved;
+    } else if (!hasCustom) {
+      await _restoreGooglePhotoIfNeeded();
+    } else {
+      profilePictureUrl = null;
+    }
+    hasPassword = data['hasPassword'] == true;
+    preferredGlucoseUnit =
+        data['preferredGlucoseUnit']?.toString() ?? preferredGlucoseUnit;
+    language = data['language']?.toString() ?? language;
+    final nextReferral = data['referralCode']?.toString().trim();
+    if (nextReferral != null && nextReferral.isNotEmpty) {
+      referralCode = nextReferral;
+    }
+    emailVerified = data['emailVerified'] == true || emailVerified;
+    final wasComplete = profileCompleted;
+    final nextComplete = data['profileCompleted'] == true;
+    if (wasComplete != nextComplete) {
+      await _persistProfileCompleted(nextComplete);
+      _bumpSession();
+    } else if (nextComplete && persist) {
+      await _persistProfileCompleted(true);
+    }
+    bedTime = data['bedTime']?.toString() ?? bedTime;
+    wakeTime = data['wakeTime']?.toString() ?? wakeTime;
+    if (data['targetLow'] != null) {
+      targetLow = (data['targetLow'] as num).toDouble();
+    }
+    if (data['targetHigh'] != null) {
+      targetHigh = (data['targetHigh'] as num).toDouble();
+    }
+    if (data['urgentLowThreshold'] != null) {
+      urgentLowThreshold = (data['urgentLowThreshold'] as num).toDouble();
+    }
+    if (data['urgentHighThreshold'] != null) {
+      urgentHighThreshold = (data['urgentHighThreshold'] as num).toDouble();
+    }
+    if (data['nightLowThreshold'] != null) {
+      nightLowThreshold = (data['nightLowThreshold'] as num).toDouble();
+    }
+    if (data['nightHighThreshold'] != null) {
+      nightHighThreshold = (data['nightHighThreshold'] as num).toDouble();
+    }
+    if (data['nightAlertsEnabled'] != null) {
+      nightAlertsEnabled = data['nightAlertsEnabled'] == true;
+    }
+    if (data['pushNotificationsEnabled'] != null) {
+      pushNotifications = data['pushNotificationsEnabled'] == true;
+    }
+    if (data['criticalGlucoseAlertsEnabled'] != null) {
+      criticalAlerts = data['criticalGlucoseAlertsEnabled'] == true;
+    }
+    if (persist) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_push', pushNotifications);
+      await prefs.setBool('pref_critical', criticalAlerts);
+    }
+    notifyListeners();
+  }
+
+  /// Seed local me from the auth response user object (no network).
+  Future<void> _seedMeFromAuthUser(Map? userMap) async {
+    if (userMap is! Map) return;
+    final seed = <String, dynamic>{
+      'id': userMap['id'],
+      'fullName': userMap['fullName'],
+      'email': userMap['email'],
+      'authProvider': userMap['authProvider'],
+      'hasPassword': userMap['hasPassword'] == true,
+      'emailVerified': userMap['emailVerified'] == true,
+      'isActive': userMap['isActive'] != false,
+      'profileCompleted': userMap['profileCompleted'] == true,
+      'preferredGlucoseUnit': userMap['preferredGlucoseUnit'],
+      'referralCode': userMap['referralCode'],
+      'profilePictureUrl': userMap['profilePictureUrl'],
+      'hasCustomProfilePicture': userMap['hasCustomProfilePicture'] == true,
+    };
+    await MeStore.merge(seed);
+    await _applyMeData(seed, persist: false);
+  }
+
+  /// Re-activate with skipWarmup so DB `sensor_sessions` matches known BLE.
+  Future<void> _promoteKnownBleSession(Map<String, dynamic>? session) async {
+    final sensorId =
+        '${session?['sensorId'] ?? session?['sensor_id'] ?? activeSensor?['sensorIdentifier'] ?? wear?.sensorSn ?? wear?.deviceId ?? ''}'
+            .trim();
+    if (sensorId.isEmpty) return;
+    try {
+      final updated = await api.activateSensorSession(
+        sensorId: sensorId,
+        skipWarmup: true,
+      );
+      activeSensorSession = updated;
+      await SensorSessionStore.save(updated, accountId: _warmupAccountId);
+      final prefs = await SharedPreferences.getInstance();
+      await _clearWarmupPrefs(prefs, cancelNotification: true);
+      _cachedWarmupEndsAt = null;
+      notifyListeners();
+    } catch (e) {
+      debugPrint('[Warmup] known-BLE promote failed: $e');
+    }
   }
 
   Future<void> _syncSensorSession({
@@ -1025,8 +1471,18 @@ class AppController extends ChangeNotifier {
     await SensorSessionStore.save(session, accountId: _warmupAccountId);
 
     final status = '${session['status']}'.toLowerCase();
-    final warming = status == 'warming_up' &&
+    var warming = status == 'warming_up' &&
         SensorSessionStore.remaining(session) > Duration.zero;
+    // Known BLE in CGMDevices → never keep a Home countdown.
+    if (warming && knownBleSkipsWarmup) {
+      warming = false;
+      activeSensorSession = {
+        ...session,
+        'status': 'active',
+        'remainingSeconds': 0,
+      };
+      unawaited(_promoteKnownBleSession(session));
+    }
     final endsAt = session['warmupEndsAt'] ?? session['warmup_ends_at'];
     final activated =
         session['activatedAt'] ?? session['activated_at'];
@@ -1041,10 +1497,17 @@ class AppController extends ChangeNotifier {
         'status': warming ? 'Warmup' : 'Active',
       };
     }
-    if (!warming) {
-      // Session already active in DB — drop stale local 120‑min timers.
+    if (!warming || pastWarmupBySensorAge || knownBleSkipsWarmup) {
+      // Active in DB, known BLE, or aged past 2h — drop false countdown.
       final prefs = await SharedPreferences.getInstance();
-      await _clearWarmupPrefs(prefs, cancelNotification: false);
+      await _clearWarmupPrefs(prefs, cancelNotification: true);
+      _cachedWarmupEndsAt = null;
+      if ((pastWarmupBySensorAge || knownBleSkipsWarmup) &&
+          status == 'warming_up') {
+        debugPrint(
+          '[Warmup] skipping countdown — known BLE or sensor past warm-up age',
+        );
+      }
     } else {
       await _persistWarmupDeadline({
         'warmupEndsAt': endsAt,
@@ -1064,10 +1527,6 @@ class AppController extends ChangeNotifier {
       final sensorData = await api.getActiveSensor();
       if (sensorData != null && sensorData.isNotEmpty) {
         activeSensor = sensorData;
-        await _syncSensorSession(fromStart: sensorData);
-        if (activeSensorSession == null) {
-          await _persistWarmupDeadline(sensorData);
-        }
         final deviceId = sensorData['deviceId'];
         final sensorId = sensorData['id'];
         if (deviceId != null) {
@@ -1081,14 +1540,33 @@ class AppController extends ChangeNotifier {
               );
               await api.cacheBinding(deviceId: devIdInt, sensorId: sensorIdInt);
             }
+            // Load CGMDevices before session sync so knownBleSkipsWarmup works.
             activeDevice = await api.getDevice(devIdInt);
           }
+        }
+        await _syncSensorSession(fromStart: sensorData);
+        // After device/sensor hydrate: drop false 2h countdown for aged /
+        // already-registered BLE sensors.
+        if (pastWarmupBySensorAge ||
+            _sessionAlreadyActive ||
+            knownBleSkipsWarmup) {
+          await _clearStaleWarmupPrefsIfPastAge();
+          final prefs = await SharedPreferences.getInstance();
+          await _clearWarmupPrefs(prefs, cancelNotification: true);
+          _cachedWarmupEndsAt = null;
+          if (knownBleSkipsWarmup &&
+              '${activeSensorSession?['status']}'.toLowerCase() ==
+                  'warming_up') {
+            unawaited(_promoteKnownBleSession(activeSensorSession));
+          }
+        } else if (activeSensorSession == null) {
+          await _persistWarmupDeadline(sensorData);
         }
       } else {
         activeSensor = null;
         activeSensorSession = null;
         await SensorSessionStore.clear();
-        await _persistWarmupDeadline(null);
+        await _persistWarmupDeadline(null, forceClear: pastWarmupBySensorAge);
         final devices = await api.getDevices();
         if (devices.isNotEmpty) {
           activeDevice = devices.first as Map<String, dynamic>;
@@ -1101,6 +1579,16 @@ class AppController extends ChangeNotifier {
 
   /// Refresh warmup / sensor state after app resume (wall clock keeps running).
   Future<void> onAppResumed() async {
+    // Catch BT toggles missed while suspended (especially iOS Control Center).
+    await runIsolated(
+      'AppController.resume.btGuard',
+      BluetoothConnectionGuard.instance.syncOnResume,
+    );
+    // Re-assert BLE collection first — OEM killers may have paused the link.
+    await runIsolated(
+      'AppController.resume.ble',
+      ensureBleBackgroundCollection,
+    );
     await runIsolated('AppController.resume.flushUploads', flushPendingUploads);
     await runIsolated(
       'AppController.resume.warmup',
@@ -1368,6 +1856,16 @@ class AppController extends ChangeNotifier {
           res['preferredGlucoseUnit'] ?? unit ?? preferredGlucoseUnit;
       language = res['language'] ?? lang ?? language;
       await _persistProfileCompleted(true);
+      await MeStore.merge({
+        'fullName': fullName,
+        'phoneNumber': phoneNumber,
+        'dateOfBirth': dateOfBirth,
+        'gender': gender,
+        'preferredGlucoseUnit': preferredGlucoseUnit,
+        'language': language,
+        'profileCompleted': true,
+        'isActive': true,
+      });
       _bumpSession();
     });
   }
@@ -1511,14 +2009,16 @@ class AppController extends ChangeNotifier {
     } else {
       await _clearDeviceSetupSkipped();
     }
-    // Route away from Login now — device/profile hydrate in background.
+    // Seed me from auth payload, then one network refresh (login / create only).
+    await _seedMeFromAuthUser(userMap is Map ? userMap : null);
+    // Route away from Login now — device hydrate in background.
     _bumpSession();
     notifyListeners();
     unawaitedIsolated(
       'AppController.syncDeviceAfterAuth',
       () => _syncDeviceStateAfterAuth(forceSetup: forceDeviceSetup),
     );
-    unawaited(loadUserProfile());
+    unawaitedIsolated('AppController.refreshMe', refreshMe);
     unawaited(_hydrateSecondary());
   }
 
@@ -1769,6 +2269,7 @@ class AppController extends ChangeNotifier {
     await _run(() async {
       await api.deleteAccount();
       authenticated = false;
+      await MeStore.clear();
       wear = null;
       history = [];
       latest = null;
@@ -1791,6 +2292,7 @@ class AppController extends ChangeNotifier {
       pendingEmailVerification = null;
       emailVerified = false;
       await _persistProfileCompleted(false);
+      await MeStore.clear();
       profilePictureUrl = null;
       wear = null;
       history = [];
@@ -1809,11 +2311,20 @@ class AppController extends ChangeNotifier {
       familyMembers = [];
       _stopFamilyAlertPolling();
       await _clearDeviceSetupSkipped();
+      _uploadQueueTimer?.cancel();
+      _uploadQueueTimer = null;
+      _uploadRetryTimer?.cancel();
+      _uploadRetryTimer = null;
       await _clearUploadQueue();
       await api.clearBackendBinding();
+      // Never permanently unpair on logout — sensor pairing must survive
+      // account sign-out. Soft-disconnect BLE collection only.
       try {
-        await CgmSdk.unbind();
+        await CgmSdk.disconnect();
       } catch (_) {}
+      unawaited(
+        NotificationService.instance.cancelBluetoothInterruptedNotification(),
+      );
       _bumpSession();
       _bumpTelemetry();
     });
@@ -2214,16 +2725,92 @@ class AppController extends ChangeNotifier {
       await loadActiveDeviceAndSensor();
       await refreshHistory();
       await _clearDeviceSetupSkipped();
+      await ensureBleBackgroundCollection();
       _bumpSession();
     });
   }
 
+  /// Temporary BLE disconnect — does **not** delete pairing or warm-up.
+  Future<void> disconnectSensor() async {
+    try {
+      await CgmSdk.disconnect();
+      if (connection == CgmConnectionState.connected) {
+        connection = CgmConnectionState.reconnecting;
+      }
+      _bumpTelemetry();
+      notifyListeners();
+    } catch (e, stack) {
+      reportAppError('AppController.disconnectSensor', e, stack);
+    }
+  }
+
+  /// Restore an existing paired sensor after temporary disconnect / BT ON.
+  Future<void> reconnectSensor() async {
+    if (!sdkReady) return;
+    try {
+      await CgmSdk.syncBluetoothAdapterState();
+      await ensureBleBackgroundCollection();
+      await CgmSdk.connect();
+      _bumpTelemetry();
+    } catch (e, stack) {
+      reportAppError('AppController.reconnectSensor', e, stack);
+      rethrow;
+    }
+  }
+
+  /// @deprecated Use [permanentlyUnpairSensor] after [SensorUnpairGuard] dialogs.
+  /// Kept for rare forced cleanup paths — prefer guarded permanent unpair.
   Future<void> unbind() async {
+    await permanentlyUnpairSensor(
+      confirmPhrase: 'UNPAIR',
+      acknowledgeCannotRepair: true,
+      acknowledgeLifeLost: true,
+      acknowledgeMonitoringStops: true,
+      acknowledgeReplacementRequired: true,
+      reason: 'legacy_unbind',
+      skipApiConfirm: true,
+    );
+  }
+
+  /// Irreversible removal after multi-step UI confirmation.
+  Future<void> permanentlyUnpairSensor({
+    required String confirmPhrase,
+    required bool acknowledgeCannotRepair,
+    required bool acknowledgeLifeLost,
+    required bool acknowledgeMonitoringStops,
+    required bool acknowledgeReplacementRequired,
+    String? reason,
+    bool skipApiConfirm = false,
+  }) async {
     await _run(() async {
-      final current = await CgmSdk.currentWear();
-      if (current == null) return;
-      await api.deactivateDevice();
-      await CgmSdk.unbind();
+      if (!skipApiConfirm) {
+        try {
+          await api.permanentlyUnpairSensor(
+            confirmPhrase: confirmPhrase,
+            acknowledgeCannotRepair: acknowledgeCannotRepair,
+            acknowledgeLifeLost: acknowledgeLifeLost,
+            acknowledgeMonitoringStops: acknowledgeMonitoringStops,
+            acknowledgeReplacementRequired: acknowledgeReplacementRequired,
+            reason: reason,
+          );
+        } catch (e) {
+          // Still allow local unbind if session already gone on server.
+          debugPrint('[Unpair] API permanentlyUnpair: $e');
+          rethrow;
+        }
+      } else {
+        try {
+          await api.deactivateDevice();
+        } catch (_) {}
+      }
+
+      try {
+        final current = await CgmSdk.currentWear();
+        if (current != null) await CgmSdk.unbind();
+      } catch (e) {
+        debugPrint('[Unpair] SDK unbind: $e');
+      }
+
       wear = null;
       latest = null;
       _clearHomeDisplayed();
@@ -2232,6 +2819,8 @@ class AppController extends ChangeNotifier {
       activeSensorSession = null;
       activeDevice = null;
       history = [];
+      _binding = null;
+      await api.clearBackendBinding();
       await SensorSessionStore.clear();
       await _persistWarmupDeadline(null, forceClear: true);
       _bumpSession();
@@ -2252,7 +2841,15 @@ class AppController extends ChangeNotifier {
           DateTime.now().difference(lastLiveAt!) < const Duration(minutes: 10);
       if (!liveFresh) {
         latest = queried;
-        if (queried != null) _maybeUpdateHomeDisplay(queried);
+        // Keep / restore Home last reading after reopen (force if card empty).
+        if (queried != null) {
+          _maybeUpdateHomeDisplay(
+            queried,
+            force: _homeDisplayedSample?.value == null,
+          );
+        }
+      } else {
+        await restoreLastReadingForHome();
       }
     } catch (e, stack) {
       reportAppError('AppController.refreshHistory', e, stack);
@@ -2263,13 +2860,14 @@ class AppController extends ChangeNotifier {
       hydrateRecentGlucoseFromServer,
     );
     _bumpTelemetry();
-    // Flush any pending offline samples to server once connectivity is present
+    // Pull-to-refresh: enqueue any local samples, then push the file queue now.
     if (history.isNotEmpty) {
-      unawaitedIsolated(
+      await runIsolated(
         'AppController.uploadHistory',
         () => _upload(history),
       );
     }
+    await flushPendingUploads();
   }
 
   /// Home reload: ask the sensor for an instant 0xD4 frame, then refresh UI.
@@ -2278,6 +2876,8 @@ class AppController extends ChangeNotifier {
   /// Suppresses false "Sensor disconnected" toasts while reload reconnects.
   bool _suppressDisconnectNotify = false;
 
+  /// Instant live reading for Home refresh icon / pull-to-refresh.
+  /// Bypasses the 5‑min Home card gate so the UI shows the new value immediately.
   Future<void> refreshLiveGlucose() async {
     if (!sdkReady || refreshingLive) return;
     refreshingLive = true;
@@ -2307,7 +2907,11 @@ class AppController extends ChangeNotifier {
         _maybeUpdateHomeDisplay(instant, force: true);
         _appendHistory([instant]);
         unawaited(_maybeLocalGlucoseAlert(instant));
-        unawaited(_upload([instant], fromLive: true));
+        // Refresh / reload icon: POST live reading to DB instantly every time.
+        await _upload([instant], fromLive: true, forceImmediate: true);
+        await flushPendingUploads();
+        _bumpTelemetry();
+        return;
       }
 
       if (_sdkConnection == CgmConnectionState.connected) {
@@ -2330,27 +2934,28 @@ class AppController extends ChangeNotifier {
         }
       }
 
-      await refreshHistory();
-      if (pulled?.value == null) {
-        final sample = await CgmSdk.latest();
-        if (sample?.value != null) {
-          latest = sample;
-          lastLiveAt = DateTime.now();
-          _maybeUpdateHomeDisplay(sample!, force: true);
-        } else if (_sdkConnection != CgmConnectionState.connected) {
-          error = 'Sensor is not connected. Keep the phone close and try again.';
-        } else {
-          error =
-              'Sensor did not return a reading yet. Keep the phone close and try again.';
-        }
+      // Instant pull failed — fall back to latest SDK sample and force the card.
+      final sample = await CgmSdk.latest();
+      if (sample?.value != null) {
+        latest = sample;
+        lastLiveAt = DateTime.now();
+        _maybeUpdateHomeDisplay(sample!, force: true);
+        await _upload([sample], fromLive: true, forceImmediate: true);
+      } else if (_sdkConnection != CgmConnectionState.connected) {
+        error = 'Sensor is not connected. Keep the phone close and try again.';
+      } else {
+        error =
+            'Sensor did not return a reading yet. Keep the phone close and try again.';
       }
+      await flushPendingUploads();
+      unawaited(refreshHistory());
       _bumpTelemetry();
     } catch (e) {
       error = 'Could not refresh sensor reading.';
       debugPrint('[Home] live reload failed: $e');
     } finally {
       refreshingLive = false;
-      // Keep suppress briefly so late connectingâ†’connected transitions settle.
+      // Keep suppress briefly so late connecting→connected transitions settle.
       Future<void>.delayed(const Duration(seconds: 2), () {
         _suppressDisconnectNotify = false;
       });
@@ -2369,10 +2974,9 @@ class AppController extends ChangeNotifier {
   Timer? _uiNotifyTimer;
   /// Keep Home/chart off the hot path — status spam was rebuilding every 1.5s.
   static const _uiNotifyMinInterval = Duration(milliseconds: 3000);
-  /// Short local window for live UI (~2GB RAM). Longer ranges use
-  /// paginated `GET /api/Glucose/history`.
-  /// Keep a full calendar day of ~1â€‘min samples for Home chart after reconnect.
-  static const _maxUiHistory = 1600;
+  /// Short local window for live UI. Longer ranges use paginated history API.
+  /// Bulk overflow lives in [GlucoseUploadQueueStore] (file), not in RAM.
+  static const _maxUiHistory = 800;
 
   /// Map a server history row (mg/dL) into an SDK sample (mmol/L).
   static GlucoseSample? sampleFromServerRow(Map<String, dynamic> row) {
@@ -2550,11 +3154,13 @@ class AppController extends ChangeNotifier {
       if (!_isFreshLiveSample(sample)) return false;
       latest = sample;
       lastLiveAt = DateTime.now();
-      // Home card only advances every 5 minutes (reload forces via force: true).
+      // Home card advances every 5 minutes; refresh icon / pull forces instantly.
       return _maybeUpdateHomeDisplay(sample);
     }
     final liveFresh = lastLiveAt != null &&
         DateTime.now().difference(lastLiveAt!) < _liveFreshWindow;
+    // While live BLE is fresh, Home card is owned by the 5‑min live cadence —
+    // do not let watch/history backfill rewrite the live number.
     if (liveFresh) return false;
     if (_isFreshLiveSample(sample)) {
       latest = sample;
@@ -2617,13 +3223,35 @@ class AppController extends ChangeNotifier {
       return;
     }
 
-    // SDK often disconnects briefly for backfill / collection restart.
-    // Hold the Connected UI so Home does not flicker Offline â†” Live.
-    // Start the grace clock once; do not extend it on every flap.
-    if (connection == CgmConnectionState.connected &&
-        (value == CgmConnectionState.reconnecting ||
-            value == CgmConnectionState.disconnected ||
-            value == CgmConnectionState.connecting)) {
+    // SDK often disconnects briefly for backfill / collection restart / app reopen.
+    // Keep Connected or Reconnecting UI so Home still shows the last reading
+    // instead of a false "Device is not connected" flash.
+    final softDrop = value == CgmConnectionState.reconnecting ||
+        value == CgmConnectionState.disconnected ||
+        value == CgmConnectionState.connecting;
+    if (hasBoundSensor && softDrop) {
+      if (connection == CgmConnectionState.connected ||
+          connection == CgmConnectionState.reconnecting) {
+        if (connection == CgmConnectionState.connected) {
+          // Stay on Connected during the grace window.
+        } else {
+          // Already reconnecting after reopen — keep that label.
+        }
+        _connectionHoldTimer ??= Timer(_connectionHold, () {
+          _connectionHoldTimer = null;
+          if (_sdkConnection == CgmConnectionState.connected) return;
+          final prevUi = connection;
+          connection = _sdkConnection;
+          _bumpTelemetry();
+          _maybeNotifySensorDisconnect(prevUi, connection);
+        });
+        return;
+      }
+      // Cold start: show Reconnecting (not hard disconnect) until BLE returns.
+      if (connection != CgmConnectionState.reconnecting) {
+        connection = CgmConnectionState.reconnecting;
+        _bumpTelemetry();
+      }
       _connectionHoldTimer ??= Timer(_connectionHold, () {
         _connectionHoldTimer = null;
         if (_sdkConnection == CgmConnectionState.connected) return;
@@ -2647,11 +3275,12 @@ class AppController extends ChangeNotifier {
     CgmConnectionState previousUi,
     CgmConnectionState next,
   ) {
-    final lostLink = next == CgmConnectionState.disconnected ||
-        next == CgmConnectionState.reconnecting;
+    // Never alarm when nothing was paired, or while still mid-reconnect after reopen.
+    if (!hasPairedSensor || showSensorDisconnectedError) return;
+    final lostLink = next == CgmConnectionState.disconnected;
     if (!sensorAlerts ||
         _suppressDisconnectNotify ||
-        previousUi != CgmConnectionState.connected ||
+        previousUi == CgmConnectionState.disconnected ||
         !lostLink) {
       return;
     }
@@ -2701,7 +3330,7 @@ class AppController extends ChangeNotifier {
     _glucoseSub ??= CgmSdk.glucose.listen((sample) {
       final shown = _setLatestIfNewer(sample, fromLive: true);
       _appendHistory([sample]);
-      // Collect every minute silently; Home card is 5â€‘min / reload gated.
+      // Collect every minute silently; Home card is 5‑min / reload gated.
       if (shown) _notifyUiThrottled(force: true);
       // After countdown: promote session only once BLE reports ready.
       if (isAwaitingSensorReady || isSensorWarming) {
@@ -2713,6 +3342,7 @@ class AppController extends ChangeNotifier {
       // cannot remain visible only on the device.
       unawaited(_upload([sample], fromLive: true));
     });
+    _ensureHomeDisplayTimer();
   }
 
   Future<void> _maybeLocalGlucoseAlert(GlucoseSample sample) async {
@@ -2821,6 +3451,8 @@ class AppController extends ChangeNotifier {
   Future<void> _upload(
     List<GlucoseSample> samples, {
     bool fromLive = false,
+    /// Home/History refresh: POST live reading to DB right now (skip 5‑min wait).
+    bool forceImmediate = false,
   }) async {
     if (!authenticated) {
       debugPrint('[GLUCOSE-UPLOAD] skipped: not authenticated');
@@ -2839,13 +3471,23 @@ class AppController extends ChangeNotifier {
     }
     final key = 'uploaded_seq_${currentWear.wearId}';
     final lastSeq = prefs.getInt(key) ?? -1;
-    // Fresh Home-Live frames: POST immediately (bypass lastSeq / Excel-fill cursor).
+    // Live frames: normal → file queue (5 min). Refresh → POST instantly.
     if (fromLive) {
       final wearSamples =
           samples.where((x) => x.wearId == currentWear.wearId).toList();
-      final live = wearSamples.where(_isFreshLiveSample).toList();
+      final live = wearSamples
+          .where(
+            (x) =>
+                x.value != null &&
+                !x.abnormal &&
+                !suppressWarmupReadings &&
+                (!x.warmup || !isSensorWarming) &&
+                (forceImmediate || _isFreshLiveSample(x)),
+          )
+          .toList();
+      final liveSeqs = {for (final s in live) s.seq};
       for (final sample in wearSamples) {
-        if (_isFreshLiveSample(sample)) continue;
+        if (liveSeqs.contains(sample.seq)) continue;
         debugPrint(
           '[GLUCOSE-LIVE] skip seq=${sample.seq} '
           'warmup=${sample.warmup} backendWarming=$isSensorWarming '
@@ -2853,44 +3495,48 @@ class AppController extends ChangeNotifier {
           'value=${sample.value}',
         );
       }
-      for (final sample in live) {
-        final mg = displayMgDl(sample);
-        if (mg == null) {
-          debugPrint(
-            '[GLUCOSE-LIVE] skip seq=${sample.seq} invalid mg from value=${sample.value}',
-          );
-          continue;
+      if (live.isNotEmpty && forceImmediate) {
+        // User refresh: send live reading to DB immediately, every time.
+        for (final sample in live) {
+          final mg = displayMgDl(sample);
+          if (mg == null) continue;
+          final measurementTime = _exactMeasurementTimeUtc(sample);
+          final receivedAt = DateTime.now().toUtc().toIso8601String();
+          try {
+            await api.saveMeasurement(
+              sensorId: binding.sensorId,
+              glucoseValue: mg,
+              measurementTime: measurementTime,
+              sequenceNumber: sample.seq & 0xffff,
+              we1CurrentNa: sample.rawCurrent,
+              deviceTemperatureC: sample.temperature,
+              batteryVoltageMv: sample.voltage?.round(),
+              receivedAt: receivedAt,
+              source: 'live',
+            );
+            final seq = sample.seq & 0xffff;
+            if (seq > lastSeq) await prefs.setInt(key, seq);
+            debugPrint(
+              '[GLUCOSE-LIVE] IMMEDIATE OK seq=$seq mg=$mg '
+              'sensor=${binding.sensorId}',
+            );
+          } catch (e) {
+            debugPrint(
+              '[GLUCOSE-LIVE] IMMEDIATE FAIL seq=${sample.seq} → queue: $e',
+            );
+            await _enqueueUploadRows(binding.sensorId, [sample]);
+          }
         }
-        final measurementTime = _exactMeasurementTimeUtc(sample);
-        final receivedAt = DateTime.now().toUtc().toIso8601String();
+      } else if (live.isNotEmpty) {
+        await _enqueueUploadRows(binding.sensorId, live);
+        final highest = live
+            .map((s) => s.seq & 0xffff)
+            .fold<int>(lastSeq, (a, b) => b > a ? b : a);
+        if (highest > lastSeq) await prefs.setInt(key, highest);
         debugPrint(
-          '[GLUCOSE-LIVE] saving seq=${sample.seq} mg=$mg '
-          'time=$measurementTime sensor=${binding.sensorId}',
+          '[GLUCOSE-LIVE] queued ${live.length} live sample(s) '
+          'sensor=${binding.sensorId}',
         );
-        try {
-          await api.saveMeasurement(
-            sensorId: binding.sensorId,
-            glucoseValue: mg,
-            measurementTime: measurementTime,
-            sequenceNumber: sample.seq & 0xffff,
-            we1CurrentNa: sample.rawCurrent,
-            deviceTemperatureC: sample.temperature,
-            batteryVoltageMv: sample.voltage?.round(),
-            receivedAt: receivedAt,
-            source: 'live',
-          );
-          // Never rewind lastSeq when Excel-fill used a higher cursor (e.g. 512)
-          // and real 0xB0 resumes at a lower seq (e.g. 134).
-          final seq = sample.seq & 0xffff;
-          if (seq > lastSeq) await prefs.setInt(key, seq);
-          debugPrint(
-            '[GLUCOSE-LIVE] OK seq=$seq mg=$mg sensor=${binding.sensorId}',
-          );
-          continue;
-        } catch (e) {
-          debugPrint('[GLUCOSE-LIVE] FAIL seq=${sample.seq} mg=$mg â†’ queue: $e');
-          await _enqueueUploadRows(binding.sensorId, [sample]);
-        }
       }
       // Non-fresh frames on the glucose stream (Excel fill) still go to the queue.
       final fill = samples
@@ -2901,7 +3547,8 @@ class AppController extends ChangeNotifier {
                 !x.abnormal &&
                 !suppressWarmupReadings &&
                 (!x.warmup || !isSensorWarming) &&
-                !_isFreshLiveSample(x),
+                !_isFreshLiveSample(x) &&
+                !liveSeqs.contains(x.seq),
           )
           .toList();
       if (fill.isNotEmpty) {
@@ -2930,8 +3577,9 @@ class AppController extends ChangeNotifier {
       '[GLUCOSE-UPLOAD] wear=${currentWear.wearId} sensor=${binding.sensorId} '
       'input=${samples.length} pending=${pending.length} lastSeq=$lastSeq',
     );
-    for (var offset = 0; offset < pending.length; offset += 500) {
-      final batch = pending.skip(offset).take(500).toList();
+    final enqueueChunk = GlucoseUploadQueueStore.flushBatchSize;
+    for (var offset = 0; offset < pending.length; offset += enqueueChunk) {
+      final batch = pending.skip(offset).take(enqueueChunk).toList();
       for (final sample in batch) {
         final mg = displayMgDl(sample);
         debugPrint(
@@ -3043,106 +3691,131 @@ class AppController extends ChangeNotifier {
       }
       await _writeUploadQueue(existing);
       if (kDebugMode) {
-        debugPrint('[GLUCOSE-UPLOAD] queued=${existing.length}');
+        debugPrint('[GLUCOSE-UPLOAD] queued=${existing.length} (file)');
       }
+      // New data waits up to 5 min; flush then pushes everything pending.
+      _scheduleBulkUpload();
     } finally {
       gate.complete();
     }
-    unawaited(flushPendingUploads());
   }
 
   Future<void> _flushUploadQueue() async {
-    // Network sync must not depend on BLE — offline readings should upload
-    // as soon as internet returns, even if the sensor is temporarily off.
+    // Push **all** pending rows now in 25-row batches (no 5‑min gaps between
+    // batches). Failed rows stay on disk and are retried; new samples wait
+    // for the next 5‑min window via [_scheduleBulkUpload].
     if (_uploadQueueFlushing || !authenticated) return;
     _uploadQueueFlushing = true;
     try {
       var queued = await _readUploadQueue();
       if (queued.isEmpty) return;
 
-      // Drop poison rows that can never succeed (bad value / missing fields).
-      final before = queued.length;
-      queued = queued.where((row) {
+      // Normalize in place — never delete rows that failed / look invalid.
+      var dirty = false;
+      for (final row in queued) {
         final mg = (row['glucoseValue'] as num?)?.toDouble();
-        final time = '${row['measurementTime'] ?? ''}';
         final sensorId = row['sensorId'];
-        if (sensorId is! int && int.tryParse('$sensorId') == null) return false;
-        if (mg == null || mg < 20 || mg > 600) return false;
-        if (time.isEmpty || DateTime.tryParse(time) == null) return false;
-        // Normalize mmol leftovers from older app builds.
-        if (mg < 30) {
+        if (mg != null && mg > 0 && mg < 30) {
           row['glucoseValue'] =
               double.parse((mg * 18.0182).toStringAsFixed(1));
+          dirty = true;
         }
         if (sensorId is! int) {
-          row['sensorId'] = int.parse('$sensorId');
-        }
-        return true;
-      }).toList();
-      if (queued.length != before) {
-        await _writeUploadQueue(queued);
-        if (kDebugMode) {
-          debugPrint(
-            '[GLUCOSE-UPLOAD] dropped ${before - queued.length} invalid queued rows',
-          );
-        }
-      }
-      if (queued.isEmpty) return;
-
-      final bySensor = <int, List<Map<String, dynamic>>>{};
-      for (final row in queued) {
-        bySensor.putIfAbsent(row['sensorId'] as int, () => []).add(row);
-      }
-      for (final entry in bySensor.entries) {
-        // Smaller batches isolate failures and avoid huge 400 payloads.
-        final rows = entry.value;
-        for (var offset = 0; offset < rows.length; offset += 50) {
-          final batch = rows.skip(offset).take(50).toList();
-          try {
-            await api.uploadGlucose(entry.key, batch);
-            queued.removeWhere((row) => batch.contains(row));
-            await _writeUploadQueue(queued);
-          } catch (e) {
-            if (kDebugMode) {
-              debugPrint(
-                '[GLUCOSE-UPLOAD] batch fail sensor=${entry.key} '
-                'size=${batch.length}: $e',
-              );
-            }
-            // Try one-by-one so one bad timestamp does not block the rest.
-            for (final row in batch) {
-              try {
-                await api.uploadGlucose(entry.key, [row]);
-                queued.remove(row);
-              } catch (rowError) {
-                if (kDebugMode) {
-                  debugPrint(
-                    '[GLUCOSE-UPLOAD] drop poison row '
-                    'time=${row['measurementTime']} value=${row['glucoseValue']}: '
-                    '$rowError',
-                  );
-                }
-                // Permanent client/server rejection — drop so the queue can drain.
-                queued.remove(row);
-              }
-            }
-            await _writeUploadQueue(queued);
+          final parsed = int.tryParse('$sensorId');
+          if (parsed != null) {
+            row['sensorId'] = parsed;
+            dirty = true;
           }
         }
       }
-      if (queued.isNotEmpty) {
-        _uploadQueueTimer ??= Timer(const Duration(minutes: 5), () {
-          _uploadQueueTimer = null;
-          unawaited(flushPendingUploads());
-        });
+      if (dirty) await _writeUploadQueue(queued);
+
+      final batchSize = GlucoseUploadQueueStore.flushBatchSize;
+      final maxPasses = GlucoseUploadQueueStore.failRetryPasses;
+
+      for (var pass = 1; pass <= maxPasses; pass++) {
+        queued = await _readUploadQueue();
+        if (queued.isEmpty) break;
+
+        if (kDebugMode) {
+          debugPrint(
+            '[GLUCOSE-UPLOAD] flush pass=$pass pending=${queued.length} '
+            'batchSize=$batchSize',
+          );
+        }
+
+        final uploadedKeys = <String>{};
+        final bySensor = <int, List<Map<String, dynamic>>>{};
+        for (final row in queued) {
+          final sid = row['sensorId'];
+          final sensorId = sid is int ? sid : int.tryParse('$sid');
+          if (sensorId == null) continue;
+          bySensor.putIfAbsent(sensorId, () => []).add(row);
+        }
+
+        // Drain every sensor completely — no waiting between batches.
+        for (final entry in bySensor.entries) {
+          final rows = entry.value;
+          for (var offset = 0; offset < rows.length; offset += batchSize) {
+            final batch = rows.skip(offset).take(batchSize).toList();
+            try {
+              await api.uploadGlucose(entry.key, batch);
+              for (final row in batch) {
+                uploadedKeys.add(GlucoseUploadQueueStore.rowKey(row));
+              }
+            } catch (e) {
+              if (kDebugMode) {
+                debugPrint(
+                  '[GLUCOSE-UPLOAD] batch fail sensor=${entry.key} '
+                  'size=${batch.length}: $e — one-by-one',
+                );
+              }
+              for (final row in batch) {
+                try {
+                  await api.uploadGlucose(entry.key, [row]);
+                  uploadedKeys.add(GlucoseUploadQueueStore.rowKey(row));
+                } catch (rowError) {
+                  if (kDebugMode) {
+                    debugPrint(
+                      '[GLUCOSE-UPLOAD] keep failed row '
+                      'time=${row['measurementTime']}: $rowError',
+                    );
+                  }
+                }
+              }
+            }
+            if (uploadedKeys.isNotEmpty) {
+              queued = await _uploadQueueStore.removeUploaded(uploadedKeys);
+              uploadedKeys.clear();
+            }
+          }
+        }
+
+        queued = await _readUploadQueue();
+        if (queued.isEmpty) break;
+        // Brief pause before another full pass over leftovers only.
+        if (pass < maxPasses) {
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+        }
       }
-      if (queued.isEmpty) unawaited(loadAlerts(pageSize: 25));
+
+      queued = await _readUploadQueue();
+      if (queued.isNotEmpty) {
+        // Still failing — retry soon. New data keeps its own 5‑min timer.
+        _scheduleFailedRetry();
+        if (kDebugMode) {
+          debugPrint(
+            '[GLUCOSE-UPLOAD] ${queued.length} failed row(s) kept — '
+            'retry in ${GlucoseUploadQueueStore.failRetryInterval.inSeconds}s',
+          );
+        }
+      } else {
+        _uploadRetryTimer?.cancel();
+        _uploadRetryTimer = null;
+        unawaited(loadAlerts(pageSize: 25));
+      }
     } catch (e) {
-      // Keep remaining queue; retry when network/app resume fires.
-      _uploadQueueTimer ??= Timer(const Duration(minutes: 5), () {
-        _uploadQueueTimer = null;
-        unawaited(flushPendingUploads());
-      });
+      _scheduleFailedRetry();
       if (kDebugMode) {
         debugPrint('[GLUCOSE-UPLOAD] queue flush failed; readings retained: $e');
       }
@@ -3191,9 +3864,12 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _uiNotifyTimer?.cancel();
+    _homeDisplayTimer?.cancel();
     _connectionHoldTimer?.cancel();
     _stopFamilyAlertPolling();
     _uploadQueueTimer?.cancel();
+    _uploadRetryTimer?.cancel();
+    unawaited(BluetoothConnectionGuard.instance.stop());
     sessionRevision.dispose();
     telemetryRevision.dispose();
     busyRevision.dispose();
