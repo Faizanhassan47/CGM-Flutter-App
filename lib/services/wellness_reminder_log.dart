@@ -61,18 +61,29 @@ class WellnessReminderLog {
     required String message,
     required DateTime at,
     String severity = 'Warning',
+    String? alertType,
   }) async {
+    final kind = (alertType ?? _inferType(id, title, message)).toLowerCase();
     await upsertMany([
       {
         'id': id,
         'title': title,
         'message': message,
-        'severity': severity,
+        'severity': 'Warning',
+        'alertType': kind,
+        'source': 'wellness',
         'timestamp': at.toIso8601String(),
         'isRead': false,
         'isCritical': false,
       },
     ]);
+  }
+
+  static String _inferType(String id, String title, String message) {
+    final text = '$id $title $message'.toLowerCase();
+    if (text.contains('water') || text.contains('hydration')) return 'water';
+    if (text.contains('meal') || text.contains('eaten')) return 'meal';
+    return 'wellness';
   }
 
   static Future<void> clear() async {

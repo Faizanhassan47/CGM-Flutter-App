@@ -1,14 +1,15 @@
+﻿import 'dart:async';
+
 import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
-import '../../features/floating_widget/screens/floating_widget_settings_screen.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ui_perf.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/app_animations.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/widgets/app_animations.dart';
+import '../../core/widgets/page_top_bar.dart';
 import 'family_circle_screen.dart';
 import 'linked_device_screen.dart';
 import 'personal_info_screen.dart';
@@ -31,16 +32,25 @@ class ProfileScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Rebuild on tab switches only — telemetry ticks update the sensor card.
+    // Rebuild when profile fields (avatar, name) change and when this tab is shown.
     final tabListenable = activeTabListenable;
-    if (tabListenable != null) {
-      return ValueListenableBuilder<int>(
-        valueListenable: tabListenable,
-        builder: (context, active, _) =>
-            _buildBody(context, liveTelemetry: active == tabIndex),
-      );
-    }
-    return _buildBody(context, liveTelemetry: isActive);
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        // Fix stale `avatars/...` keys after hot reload (never during build notify).
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          controller.ensureProfilePictureResolved();
+        });
+        if (tabListenable != null) {
+          return ValueListenableBuilder<int>(
+            valueListenable: tabListenable,
+            builder: (context, active, _) =>
+                _buildBody(context, liveTelemetry: active == tabIndex),
+          );
+        }
+        return _buildBody(context, liveTelemetry: isActive);
+      },
+    );
   }
 
   Widget _buildBody(BuildContext context, {required bool liveTelemetry}) {
@@ -120,7 +130,7 @@ class ProfileScreen extends StatelessWidget {
                         GestureDetector(
                           onTap: () => _pickAndUploadAvatar(context),
                           child: _CachedAvatar(
-                            url: controller.profilePictureUrl,
+                            controller: controller,
                             size: 58,
                           ),
                         ),
@@ -386,24 +396,6 @@ class ProfileScreen extends StatelessWidget {
                         );
                       },
                     ),
-                    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ...[
-                      _buildDivider(),
-                      _buildSettingsTile(
-                        icon: Icons.picture_in_picture_alt_rounded,
-                        title: 'Floating Glucose Widget',
-                        subtitle: 'Live reading over other apps',
-                        onTap: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => FloatingWidgetSettingsScreen(
-                                controller: controller,
-                                service: controller.floatingWidget,
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ],
                     _buildDivider(),
                     _buildSettingsTile(
                       icon: Icons.lock_outline_rounded,
@@ -549,7 +541,7 @@ class ProfileScreen extends StatelessWidget {
                   icon: Icons.access_time_filled_rounded,
                   iconColor: AppTheme.primaryPurple,
                   label: 'Sensor Wear',
-                  value: 'Day $dayPassed of 14 • $remainingDays days left',
+                  value: 'Day $dayPassed of 14 · $remainingDays days left',
                   hasProgressBar: true,
                   progressRatio: wearRatio,
                   progressColor: AppTheme.primaryPurple,
@@ -572,7 +564,7 @@ class ProfileScreen extends StatelessWidget {
           const Divider(color: AppPalette.hexFFF2EEF8),
           const SizedBox(height: 8),
           Text(
-            'Model:  Circle $deviceModel   •   Firmware: $firmware   •   SN: $serialNumber',
+            'Model:  Circle $deviceModel    Firmware: $firmware     SN: $serialNumber',
             textAlign: TextAlign.center,
             style: const TextStyle(
               fontSize: 11,
@@ -906,7 +898,7 @@ class ProfileScreen extends StatelessWidget {
 
                   // Urgent Critical Low
                   _buildThresholdSlider(
-                    label: '🚨 Urgent Critical Low (Emergency Alarm)',
+                    label: 'ðŸš¨ Urgent Critical Low (Emergency Alarm)',
                     value: localUrgentLow,
                     min: 45,
                     max: 70,
@@ -926,7 +918,7 @@ class ProfileScreen extends StatelessWidget {
 
                   // Urgent Critical High
                   _buildThresholdSlider(
-                    label: '🚨 Urgent Critical High (Emergency Alarm)',
+                    label: 'ðŸš¨ Urgent Critical High (Emergency Alarm)',
                     value: localUrgentHigh,
                     min: 200,
                     max: 350,
@@ -1183,7 +1175,7 @@ class ProfileScreen extends StatelessWidget {
       );
 
       // UCrop output is JPEG; always send an image/* Content-Type (plain
-      // MultipartFile defaults to application/octet-stream → API 400).
+      // MultipartFile defaults to application/octet-stream â†’ API 400).
       final uploadName = croppedFile.path.toLowerCase().endsWith('.png')
           ? 'avatar.png'
           : 'avatar.jpg';
@@ -1212,43 +1204,112 @@ class ProfileScreen extends StatelessWidget {
   }
 }
 
-class _CachedAvatar extends StatelessWidget {
-  const _CachedAvatar({required this.url, required this.size});
-  final String? url;
+class _CachedAvatar extends StatefulWidget {
+  const _CachedAvatar({
+    required this.controller,
+    required this.size,
+  });
+  final AppController controller;
   final double size;
 
   @override
+  State<_CachedAvatar> createState() => _CachedAvatarState();
+}
+
+class _CachedAvatarState extends State<_CachedAvatar> {
+  int _retry = 0;
+  String? _lastRaw;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(widget.controller.ensureGoogleProfilePhoto());
+    });
+  }
+
+  String? _networkUrlFor(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    final resolved = widget.controller.resolveProfilePictureUrl(raw) ??
+        (raw.startsWith('http://') || raw.startsWith('https://') ? raw : null);
+    if (resolved == null || resolved.isEmpty) return null;
+    if (_retry == 0) return resolved;
+    final sep = resolved.contains('?') ? '&' : '?';
+    return '$resolved${sep}r=$_retry';
+  }
+
+  void _scheduleRetry() {
+    if (!mounted || _retry >= 3) return;
+    Future<void>.delayed(Duration(milliseconds: 800 * (_retry + 1)), () {
+      if (!mounted) return;
+      setState(() => _retry += 1);
+      unawaited(widget.controller.ensureGoogleProfilePhoto());
+      if (widget.controller.hasCustomProfilePicture) {
+        unawaited(widget.controller.loadUserProfile());
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final hasUrl = url != null && url!.isNotEmpty;
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        border: Border.all(color: AppTheme.primaryPurple, width: 2),
-        color: AppTheme.lightPurpleBg,
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: hasUrl
-          ? Image.network(
-              url!,
-              width: size,
-              height: size,
-              fit: BoxFit.cover,
-              cacheWidth: UiPerf.cachePx(context, size),
-              filterQuality: UiPerf.imageFilter(context),
-              gaplessPlayback: true,
-              errorBuilder: (_, __, ___) => Icon(
-                Icons.person_outline_rounded,
-                color: AppTheme.primaryPurple,
-                size: size * 0.55,
-              ),
-            )
-          : Icon(
-              Icons.person_outline_rounded,
-              color: AppTheme.primaryPurple,
-              size: size * 0.55,
-            ),
+    return ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) {
+        final raw = widget.controller.profilePictureUrl?.trim();
+        if (raw != _lastRaw) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            setState(() {
+              _lastRaw = raw;
+              _retry = 0;
+            });
+          });
+        }
+        final networkUrl = _networkUrlFor(raw);
+        final headers = networkUrl != null &&
+                networkUrl.contains('/api/Profile/picture')
+            ? widget.controller.api.authImageHeaders
+            : const <String, String>{};
+        final size = widget.size;
+        return Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(color: AppTheme.primaryPurple, width: 2),
+            color: AppTheme.lightPurpleBg,
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: networkUrl != null
+              ? Image.network(
+                  networkUrl,
+                  key: ValueKey<String>('$networkUrl#$_retry'),
+                  width: size,
+                  height: size,
+                  fit: BoxFit.cover,
+                  headers: headers,
+                  cacheWidth: UiPerf.cachePx(context, size),
+                  filterQuality: UiPerf.imageFilter(context),
+                  gaplessPlayback: true,
+                  errorBuilder: (context, error, stack) {
+                    debugPrint(
+                      '[Avatar] load failed url=$networkUrl error=$error',
+                    );
+                    _scheduleRetry();
+                    return Icon(
+                      Icons.person_outline_rounded,
+                      color: AppTheme.primaryPurple,
+                      size: size * 0.55,
+                    );
+                  },
+                )
+              : Icon(
+                  Icons.person_outline_rounded,
+                  color: AppTheme.primaryPurple,
+                  size: size * 0.55,
+                ),
+        );
+      },
     );
   }
 }

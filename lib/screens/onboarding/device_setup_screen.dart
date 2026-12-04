@@ -1,10 +1,10 @@
-import 'package:flutter/material.dart';
+﻿import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:cgm_sdk/cgm_sdk.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ui_perf.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/pill_button.dart';
+import '../../core/widgets/pill_button.dart';
 import 'system_self_check.dart';
 
 class DeviceSetupScreen extends StatefulWidget {

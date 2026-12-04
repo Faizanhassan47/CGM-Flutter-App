@@ -1,107 +1,143 @@
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'core/app_config.dart';
-import 'core/app_theme.dart';
-import 'screens/auth/email_verification_screen.dart';
-import 'screens/auth/login_screen.dart';
+import 'core/constants/app_config.dart';
+import 'core/constants/app_routes.dart';
+// API path catalog: core/constants/api_routes.dart (used by ApiService).
+import 'core/theme/app_theme.dart';
+import 'core/utils/app_error_report.dart';
+import 'core/widgets/app_loading.dart';
+import 'features/auth/presentation/email_verification_screen.dart';
+import 'features/auth/presentation/forgot_password_screen.dart';
+import 'features/auth/presentation/login_screen.dart';
+import 'features/auth/presentation/signup_screen.dart';
+import 'screens/alerts/alerts_screen.dart';
+import 'screens/app_update_gate.dart';
+import 'screens/history/history_screen.dart';
 import 'screens/main_shell.dart';
 import 'screens/onboarding/device_onboarding_gate.dart';
+import 'screens/onboarding/device_setup_screen.dart';
+import 'screens/onboarding/pairing_guide_screen.dart';
 import 'screens/onboarding/patient_profile_setup_screen.dart';
 import 'screens/onboarding/welcome_screen.dart';
+import 'screens/profile/diet_assistant_screen.dart';
+import 'screens/profile/family_circle_screen.dart';
+import 'screens/profile/linked_device_screen.dart';
+import 'screens/profile/notification_preferences_screen.dart';
+import 'screens/profile/personal_info_screen.dart';
+import 'screens/profile/profile_screen.dart';
+import 'screens/profile/sleep_monitoring_screen.dart';
+import 'screens/reports/reports_screen.dart';
+import 'screens/wellness/daily_activities_screen.dart';
+import 'screens/wellness/meal_reminders_screen.dart';
+import 'screens/wellness/reminder_settings_screen.dart';
+import 'screens/wellness/water_reminders_screen.dart';
+import 'screens/wellness/wellness_history_screen.dart';
+import 'screens/wellness/wellness_screen.dart';
 import 'services/api_service.dart';
-import 'services/notification_service.dart';
 import 'services/app_update_service.dart';
-import 'screens/app_update_gate.dart';
-import 'features/floating_widget/widgets/floating_glucose_widget.dart';
+import 'services/notification_service.dart';
 import 'state/app_controller.dart';
-import 'widgets/app_loading.dart';
-
-/// Overlay isolate entry — required by flutter_overlay_window.
-@pragma('vm:entry-point')
-void overlayMain() {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(
-    const MaterialApp(
-      debugShowCheckedModeBanner: false,
-      home: Material(
-        type: MaterialType.transparency,
-        child: FloatingGlucoseWidget(),
-      ),
-    ),
-  );
-}
 
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  // Keep decoded image memory bounded on ~2GB RAM phones.
-  PaintingBinding.instance.imageCache.maximumSize = 24;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 24 << 20;
-  await AppConfig.load();
+  runZonedGuarded(() async {
+    WidgetsFlutterBinding.ensureInitialized();
 
-  try {
-    await Firebase.initializeApp();
-    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
-  } catch (e) {
-    debugPrint('[Firebase] Startup initialization note: $e');
-  }
+    FlutterError.onError = (FlutterErrorDetails details) {
+      if (kDebugMode) {
+        FlutterError.presentError(details);
+      }
+      reportAppError('Flutter Framework', details.exception, details.stack);
+    };
 
-  // In release APKs, Flutter defaults to a blank/white container on unhandled errors.
-  // This custom ErrorWidget ensures any startup error is visibly readable instead of a white screen.
-  ErrorWidget.builder = (FlutterErrorDetails details) {
-    debugPrint('[UI ERROR] ${details.exceptionAsString()}');
-    if (details.stack != null) {
-      debugPrintStack(stackTrace: details.stack);
-    }
-    return Directionality(
-      textDirection: TextDirection.ltr,
-      child: ColoredBox(
-        color: Colors.white,
-        child: SafeArea(
+    PlatformDispatcher.instance.onError = (error, stack) {
+      reportAppError('Platform', error, stack);
+      return true;
+    };
+
+    // Patient-facing fallback — never dump stack traces in production UI.
+    ErrorWidget.builder = (FlutterErrorDetails details) {
+      reportAppError('Widget Build', details.exception, details.stack);
+      return const Directionality(
+        textDirection: TextDirection.ltr,
+        child: Center(
           child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Icon(Icons.error_outline, color: Colors.red, size: 48),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'Application Startup Error',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.black87,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Text(
-                    details.exceptionAsString(),
-                    style: const TextStyle(
-                      color: Colors.redAccent,
-                      fontSize: 13,
-                      fontFamily: 'monospace',
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    details.stack?.toString() ?? '',
-                    style: const TextStyle(color: Colors.black54, fontSize: 10),
-                  ),
-                ],
-              ),
+            padding: EdgeInsets.all(16),
+            child: Text(
+              'This component is temporarily unavailable.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.grey, fontSize: 14),
+            ),
+          ),
+        ),
+      );
+    };
+
+    // Keep decoded image memory bounded on ~2GB RAM phones.
+    PaintingBinding.instance.imageCache.maximumSize = 24;
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 24 << 20;
+
+    try {
+      await AppConfig.load();
+    } catch (error, stack) {
+      reportAppError('AppConfig', error, stack);
+      runApp(const StartupErrorApp());
+      return;
+    }
+
+    try {
+      await Firebase.initializeApp();
+      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+    } catch (error, stack) {
+      reportAppError('Firebase', error, stack);
+    }
+
+    runApp(const CircleApp());
+  }, (error, stack) {
+    reportAppError('Unhandled Async Error', error, stack);
+  });
+}
+
+/// Shown only when essential configuration cannot load.
+class StartupErrorApp extends StatelessWidget {
+  const StartupErrorApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: Scaffold(
+        body: Center(
+          child: Padding(
+            padding: EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.error_outline, size: 48, color: Colors.red),
+                SizedBox(height: 16),
+                Text(
+                  'Unable to start Circle CGM',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                ),
+                SizedBox(height: 12),
+                Text(
+                  'Live glucose monitoring is unavailable. '
+                  'Please restart the application.',
+                  textAlign: TextAlign.center,
+                ),
+              ],
             ),
           ),
         ),
       ),
     );
-  };
-
-  runApp(const CircleApp());
+  }
 }
 
 class CircleApp extends StatefulWidget {
@@ -114,74 +150,157 @@ class CircleApp extends StatefulWidget {
 class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
   late final AppController controller = AppController(ApiService());
   AppUpdatePolicy? updatePolicy;
-  bool? _welcomeSeen;
+  /// false = show welcome until prefs confirm it was already seen.
+  bool? _welcomeSeen = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    controller.initialize();
+    unawaited(_safeInitializeController());
     // Defer store/update check so it does not compete with first Home paint.
     Future<void>.delayed(const Duration(milliseconds: 1200), () {
       if (mounted) unawaited(_checkUpdates());
     });
-    SharedPreferences.getInstance().then((prefs) {
-      if (mounted) setState(() => _welcomeSeen = prefs.getBool('circle_welcome_seen') ?? false);
-    });
+    unawaited(_loadWelcomeSeen());
+  }
+
+  Future<void> _safeInitializeController() async {
+    try {
+      await controller.initialize();
+    } catch (error, stack) {
+      reportAppError('AppController.initialize', error, stack);
+    }
+  }
+
+  Future<void> _loadWelcomeSeen() async {
+    try {
+      final prefs = await SharedPreferences.getInstance()
+          .timeout(const Duration(seconds: 2));
+      if (!mounted) return;
+      setState(
+        () => _welcomeSeen = prefs.getBool('circle_welcome_seen') ?? false,
+      );
+    } catch (error, stack) {
+      reportAppError('SharedPreferences.welcome', error, stack);
+      if (mounted) setState(() => _welcomeSeen = false);
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       // Wall-clock warmup + offline upload queue continue while app is closed.
-      unawaited(controller.onAppResumed());
+      unawaited(() async {
+        try {
+          await controller.onAppResumed();
+        } catch (error, stack) {
+          reportAppError('AppController.onAppResumed', error, stack);
+        }
+      }());
     }
   }
 
   Future<void> _finishWelcome() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('circle_welcome_seen', true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('circle_welcome_seen', true);
+    } catch (error, stack) {
+      reportAppError('SharedPreferences.finishWelcome', error, stack);
+    }
     if (mounted) setState(() => _welcomeSeen = true);
   }
 
   Future<void> _checkUpdates() async {
-    final policy = await AppUpdateService.instance.check();
-    if (mounted) setState(() => updatePolicy = policy);
-    if (mounted &&
-        policy.state == UpdateState.optionalUpdate &&
-        !AppUpdateService.instance.optionalShown) {
-      AppUpdateService.instance.markOptionalShown();
-      await showDialog<void>(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('Update Available'),
-          content: Text(
-            policy.releaseNotes.isEmpty
-                ? (policy.message.isEmpty
-                      ? 'A new version of Circle CGM is available.'
-                      : policy.message)
-                : policy.releaseNotes,
+    try {
+      final policy = await AppUpdateService.instance.check();
+      if (mounted) setState(() => updatePolicy = policy);
+      if (mounted &&
+          policy.state == UpdateState.optionalUpdate &&
+          !AppUpdateService.instance.optionalShown) {
+        AppUpdateService.instance.markOptionalShown();
+        await showDialog<void>(
+          context: context,
+          builder: (_) => AlertDialog(
+            title: const Text('Update Available'),
+            content: Text(
+              policy.releaseNotes.isEmpty
+                  ? (policy.message.isEmpty
+                        ? 'A new version of Circle CGM is available.'
+                        : policy.message)
+                  : policy.releaseNotes,
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Later'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  Navigator.pop(context);
+                  AppUpdateService.instance.launchUpdate(
+                    policy,
+                    mandatory: false,
+                  );
+                },
+                child: const Text('Update Now'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Later'),
-            ),
-            FilledButton(
-              onPressed: () {
-                Navigator.pop(context);
-                AppUpdateService.instance.launchUpdate(
-                  policy,
-                  mandatory: false,
-                );
-              },
-              child: const Text('Update Now'),
-            ),
-          ],
-        ),
-      );
+        );
+      }
+    } catch (error, stack) {
+      reportAppError('AppUpdateService', error, stack);
     }
   }
+
+  /// Named screen routes (push with [Navigator.pushNamed]).
+  /// Auth gate still uses [home] below.
+  Map<String, WidgetBuilder> get _appRoutes => {
+        AppRoutes.welcome: (_) => WelcomeScreen(onDone: _finishWelcome),
+        AppRoutes.login: (_) => LoginScreen(controller: controller),
+        AppRoutes.signup: (_) => SignupScreen(controller: controller),
+        AppRoutes.forgotPassword: (_) =>
+            ForgotPasswordScreen(controller: controller),
+        AppRoutes.emailVerification: (_) => EmailVerificationScreen(
+              controller: controller,
+              email: controller.pendingEmailVerification ?? '',
+            ),
+        AppRoutes.patientProfileSetup: (_) =>
+            PatientProfileSetupScreen(controller: controller),
+        AppRoutes.deviceOnboarding: (_) =>
+            DeviceOnboardingGate(controller: controller),
+        AppRoutes.deviceSetup: (_) => DeviceSetupScreen(controller: controller),
+        AppRoutes.pairingGuide: (_) => const PairingGuideScreen(),
+        AppRoutes.home: (_) => MainShell(controller: controller),
+        AppRoutes.history: (_) => HistoryScreen(controller: controller),
+        AppRoutes.alerts: (_) => AlertsScreen(controller: controller),
+        AppRoutes.reports: (_) => ReportsScreen(controller: controller),
+        AppRoutes.profile: (_) => ProfileScreen(controller: controller),
+        AppRoutes.personalInfo: (_) =>
+            PersonalInfoScreen(controller: controller),
+        AppRoutes.linkedDevice: (_) =>
+            LinkedDeviceScreen(controller: controller),
+        AppRoutes.familyCircle: (_) =>
+            FamilyCircleScreen(controller: controller),
+        AppRoutes.dietAssistant: (_) =>
+            DietAssistantScreen(api: controller.api),
+        AppRoutes.sleepMonitoring: (_) =>
+            SleepMonitoringScreen(controller: controller),
+        AppRoutes.notificationPreferences: (_) =>
+            NotificationPreferencesScreen(controller: controller),
+        AppRoutes.wellness: (_) => WellnessScreen(api: controller.api),
+        AppRoutes.wellnessHistory: (_) =>
+            WellnessHistoryScreen(api: controller.api),
+        AppRoutes.dailyActivities: (_) =>
+            DailyActivitiesScreen(api: controller.api),
+        AppRoutes.mealReminders: (_) =>
+            MealRemindersScreen(api: controller.api),
+        AppRoutes.waterReminders: (_) =>
+            WaterRemindersScreen(api: controller.api),
+        AppRoutes.reminderSettings: (_) =>
+            ReminderSettingsScreen(api: controller.api),
+      };
 
   @override
   Widget build(BuildContext context) {
@@ -197,6 +316,7 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
           },
         ),
       ),
+      routes: _appRoutes,
       // Listen to sessionRevision — NOT the full controller — so glucose /
       // history ticks never rebuild MainShell from the app root.
       home: ValueListenableBuilder<int>(
@@ -205,7 +325,9 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
           if (updatePolicy?.state == UpdateState.mandatoryUpdate) {
             return AppUpdateGate(policy: updatePolicy!);
           }
-          if (controller.loading && !controller.sdkReady) {
+          // Cold-start splash only. Auth/_run must not flip loading, and even
+          // if it did, never trap an already-authenticated user on SplashView.
+          if (controller.loading && !controller.authenticated) {
             return const SplashView();
           }
 
@@ -216,9 +338,8 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
               email: controller.pendingEmailVerification!,
             );
           } else if (!controller.authenticated) {
-            if (_welcomeSeen == null) {
-              screen = const SplashView();
-            } else if (_welcomeSeen == false) {
+            // Prefer login over indefinite splash if prefs are still loading.
+            if (_welcomeSeen == false) {
               screen = WelcomeScreen(onDone: _finishWelcome);
             } else {
               screen = LoginScreen(controller: controller);
@@ -236,7 +357,7 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
           return AppBusyGate(
             busyListenable: controller.busyRevision,
             isBusy: () => controller.isAppBusy && controller.sdkReady,
-            message: controller.authenticated ? 'Loading…' : 'Signing in…',
+            message: controller.authenticated ? 'Loading...' : 'Signing in...',
             child: screen,
           );
         },

@@ -1,8 +1,8 @@
-import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
+﻿import 'package:flutter/material.dart';
+import '../../core/theme/app_theme.dart';
 import '../../services/api_service.dart';
-import '../../widgets/app_loading.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/widgets/app_loading.dart';
+import '../../core/widgets/page_top_bar.dart';
 import '../../services/notification_service.dart';
 
 class WaterRemindersScreen extends StatefulWidget {
@@ -46,6 +46,11 @@ class _WaterRemindersScreenState extends State<WaterRemindersScreen> {
         settings = loaded;
         loading = false;
       });
+      // Reschedule on-device water reminders after load.
+      await NotificationService.instance.scheduleWellness(
+        settings: loaded,
+        schedules: (response['schedules'] as List?) ?? [],
+      );
     } catch (_) {
       if (mounted) setState(() => loading = false);
     }
@@ -118,7 +123,7 @@ class _WaterRemindersScreenState extends State<WaterRemindersScreen> {
             keyboardType: TextInputType.number,
             decoration: InputDecoration(
               labelText: 'Minutes',
-              hintText: '5–720 minutes',
+              hintText: '5—720 minutes',
               suffixText: 'min',
               errorText: error,
             ),
@@ -154,7 +159,7 @@ class _WaterRemindersScreenState extends State<WaterRemindersScreen> {
   @override
   Widget build(BuildContext context) {
     if (loading) {
-      const body = AppLoadingBody(message: 'Loading…');
+      const body = AppLoadingBody(message: 'Loading...');
       return widget.embedded ? body : const Scaffold(body: body);
     }
     final interval =
@@ -164,6 +169,26 @@ class _WaterRemindersScreenState extends State<WaterRemindersScreen> {
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
         children: [
           _hero(goal),
+          const SizedBox(height: 14),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFEFF9FF),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFBFE4FF)),
+            ),
+            child: const Text(
+              'When a hydration reminder arrives, log without opening the app: '
+              'tap 250 mL, 500 mL, or Enter mL and type your amount.',
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.35,
+                color: ink,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
           const SizedBox(height: 26),
           const Text(
             'Reminder interval',
@@ -351,7 +376,7 @@ class _WaterRemindersScreenState extends State<WaterRemindersScreen> {
           contentPadding: const EdgeInsets.only(left: 72, right: 18),
           title: const Text('Schedule'),
           trailing: Text(
-            '${settings['quietStart'] ?? '22:00'} – ${settings['quietEnd'] ?? '07:00'}',
+            '${settings['quietStart'] ?? '22:00'} — ${settings['quietEnd'] ?? '07:00'}',
             style: const TextStyle(fontWeight: FontWeight.w700, color: ink),
           ),
         ),

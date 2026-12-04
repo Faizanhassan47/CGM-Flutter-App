@@ -1,13 +1,13 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:intl/intl.dart';
-import '../../core/app_theme.dart';
-import '../../core/device_time.dart';
-import '../../core/ui_perf.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/device_time.dart';
+import '../../core/utils/ui_perf.dart';
 import '../../services/notification_service.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/widgets/page_top_bar.dart';
 import 'alert_category.dart';
 
 class AlertsScreen extends StatefulWidget {
@@ -286,7 +286,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                 children: [
                   PageTopBar(
                     title: 'Notifications',
-                    subtitle: 'Glucose, sensor, and reminder alerts',
+                    subtitle: 'Critical glucose · Warning meal & water',
                     trailing: PopupMenuButton<String>(
                       padding: EdgeInsets.zero,
                       icon: const Icon(
@@ -380,10 +380,14 @@ class _AlertsScreenState extends State<AlertsScreen> {
                             color: AppColors.textDisabled,
                           ),
                           const SizedBox(height: 18),
-                          const Text(
-                            'Your notifications live here',
+                          Text(
+                            selectedFilter == 'Warning'
+                                ? 'No meal or water reminders yet'
+                                : selectedFilter == 'Critical'
+                                    ? 'No critical alerts yet'
+                                    : 'Your notifications live here',
                             textAlign: TextAlign.center,
-                            style: TextStyle(
+                            style: const TextStyle(
                               fontSize: 18,
                               fontWeight: FontWeight.w800,
                               color: AppTheme.darkPurple,

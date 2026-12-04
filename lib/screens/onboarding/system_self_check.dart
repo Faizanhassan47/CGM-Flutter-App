@@ -1,12 +1,12 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
-import '../../core/app_config.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
+import '../../core/constants/app_config.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ui_perf.dart';
 
 class PhoneReadiness {
   const PhoneReadiness({

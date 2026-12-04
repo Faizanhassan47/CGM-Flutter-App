@@ -1,12 +1,14 @@
-import 'dart:convert';
+﻿import 'dart:convert';
 import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
-import '../core/app_config.dart';
-import 'logging_http_client.dart';
+import '../api/axios_instance.dart';
+import '../core/constants/app_config.dart';
+import '../core/constants/api_routes.dart';
+import '../core/utils/app_error_report.dart';
 
 /// Exception thrown for any API communication or validation errors.
 class ApiException implements Exception {
@@ -94,9 +96,14 @@ class ApiException implements Exception {
 
 /// Represents the active device and sensor ID binding stored locally.
 class BackendBinding {
-  const BackendBinding({required this.deviceId, required this.sensorId});
+  const BackendBinding({
+    required this.deviceId,
+    required this.sensorId,
+    this.session,
+  });
   final int deviceId;
   final int sensorId;
+  final Map<String, dynamic>? session;
 }
 
 /// Centralized API Service for the Circle CGM Flutter application.
@@ -112,8 +119,12 @@ class BackendBinding {
 /// - System Dictionaries, Articles & Notifications
 class ApiService {
   ApiService({http.Client? client})
-    : _client = client ?? LoggingHttpClient(http.Client()) {
-    debugPrint('[API] Backend base URL: ${AppConfig.apiBaseUrl}');
+    : _client = client ?? AxiosInstance.client {
+    debugPrint('[API] Backend base URL: ${AxiosInstance.baseUrl}');
+    AxiosInstance.onAccessTokenUpdated = (token) {
+      _accessToken = token;
+      onAccessTokenUpdated?.call(token);
+    };
   }
 
   final http.Client _client;
@@ -122,22 +133,29 @@ class ApiService {
   String? _accessToken;
   String? _refreshToken;
 
+  /// Current JWT for Socket.IO /hubs/glucose auth.
+  String? get accessToken => _accessToken;
+
+  /// Fired whenever a new access JWT is saved (login / refresh).
+  void Function(String accessToken)? onAccessTokenUpdated;
+
+  /// Headers for [Image.network] avatar loads against GET /api/Profile/picture.
+  Map<String, String> get authImageHeaders => AxiosInstance.authHeaders;
+
+  /// Authenticated avatar URL hosted by this API (works on LAN phones).
+  String profilePictureDisplayUrl({Object? version}) {
+    final uri = _uri(ApiRoutes.profilePicture, {
+      'v': '${version ?? DateTime.now().millisecondsSinceEpoch}',
+    });
+    return uri.toString();
+  }
+
   // ---------------------------------------------------------------------------
   // Core HTTP & URL Helpers
   // ---------------------------------------------------------------------------
 
-  Uri _uri(String path, [Map<String, dynamic>? query]) {
-    final base = Uri.parse(
-      AppConfig.apiBaseUrl.endsWith('/')
-          ? AppConfig.apiBaseUrl
-          : '${AppConfig.apiBaseUrl}/',
-    );
-    final cleanPath = path.startsWith('/') ? path.substring(1) : path;
-    final uri = base.resolve(cleanPath);
-    return query == null
-        ? uri
-        : uri.replace(queryParameters: query.map((k, v) => MapEntry(k, '$v')));
-  }
+  Uri _uri(String path, [Map<String, dynamic>? query]) =>
+      AxiosInstance.resolve(path, query);
 
   Future<dynamic> get(String path, {Map<String, dynamic>? query}) =>
       _send('GET', path, query: query);
@@ -158,50 +176,63 @@ class ApiService {
     bool retry = true,
     int queueAttempt = 1,
   }) async {
-    final request = http.Request(method, _uri(path, query));
-    request.headers.addAll({
-      'Content-Type': 'application/json',
-      if (_accessToken != null) 'Authorization': 'Bearer $_accessToken',
-    });
-    if (body != null) request.body = jsonEncode(body);
-
-    final streamed = await _client.send(request);
-    final response = await http.Response.fromStream(streamed);
-
-    if (response.statusCode == 401 && retry && await _refresh()) {
-      return _send(
-        method,
-        path,
-        body: body,
-        query: query,
-        retry: false,
-        queueAttempt: queueAttempt,
-      );
-    }
-
     try {
-      return _handle(response);
-    } on ApiException catch (e) {
-      // Retry QUEUE_BUSY / RATE_LIMITED using server-suggested backoff.
-      const maxQueueAttempts = 3;
-      if (e.isRetryablePressure && queueAttempt < maxQueueAttempts) {
-        final waitMs = e.retryAfterMs ?? (400 * queueAttempt);
-        debugPrint(
-          '[API] ${e.isRateLimited ? 'RATE_LIMITED' : 'QUEUE_BUSY'} on $path '
-          'lane=${e.queueLane ?? '?'} '
-          '(attempt $queueAttempt/$maxQueueAttempts) — retry in ${waitMs}ms',
-        );
-        await Future<void>.delayed(Duration(milliseconds: waitMs));
+      final request = http.Request(method, _uri(path, query));
+      request.headers.addAll({
+        'Content-Type': 'application/json',
+        if (_accessToken != null) 'Authorization': 'Bearer $_accessToken',
+        if (_refreshToken != null && _refreshToken!.isNotEmpty)
+          'Cookie': 'refreshToken=$_refreshToken',
+      });
+      if (body != null) request.body = jsonEncode(body);
+
+      final streamed = await _client.send(request);
+      final response = await http.Response.fromStream(streamed);
+
+      // Access expired → refresh + update Users.AccessToken; do not log out.
+      if (response.statusCode == 401 && retry && await _refresh()) {
         return _send(
           method,
           path,
           body: body,
           query: query,
-          retry: retry,
-          queueAttempt: queueAttempt + 1,
+          retry: false,
+          queueAttempt: queueAttempt,
         );
       }
+
+      try {
+        return _handle(response);
+      } on ApiException catch (e) {
+        // Retry QUEUE_BUSY / RATE_LIMITED using server-suggested backoff.
+        const maxQueueAttempts = 3;
+        if (e.isRetryablePressure && queueAttempt < maxQueueAttempts) {
+          final waitMs = e.retryAfterMs ?? (400 * queueAttempt);
+          debugPrint(
+            '[API] ${e.isRateLimited ? 'RATE_LIMITED' : 'QUEUE_BUSY'} on $path '
+            'lane=${e.queueLane ?? '?'} '
+            '(attempt $queueAttempt/$maxQueueAttempts) — retry in ${waitMs}ms',
+          );
+          await Future<void>.delayed(Duration(milliseconds: waitMs));
+          return _send(
+            method,
+            path,
+            body: body,
+            query: query,
+            retry: retry,
+            queueAttempt: queueAttempt + 1,
+          );
+        }
+        rethrow;
+      }
+    } on ApiException {
       rethrow;
+    } catch (e, stack) {
+      reportAppError('ApiService.$method $path', e, stack);
+      throw ApiException(
+        'Network error. Check your connection and try again.',
+        data: {'cause': '$e'},
+      );
     }
   }
 
@@ -253,32 +284,37 @@ class ApiService {
 
   Future<bool> restoreSession() async {
     try {
-      _accessToken = await _storage.read(key: 'aima_access_token');
-      _refreshToken = await _storage.read(key: 'aima_refresh_token');
+      await AxiosInstance.restoreTokens();
+      _accessToken = AxiosInstance.accessToken;
+      _refreshToken = AxiosInstance.refreshToken;
       if (_accessToken == null) return false;
       try {
         await getProfile();
         return true;
       } on ApiException catch (e) {
-        if (e.statusCode != 401 || !await _refresh()) {
+        if (e.statusCode == 401) {
+          // Soft expiry: refresh + DB AccessToken update; stay signed in.
+          if (await _refresh()) return true;
+          // Only log out when refresh itself is invalid/expired.
           await _clearTokens();
           return false;
         }
-        return true;
+        rethrow;
       }
     } catch (e) {
       debugPrint('[API] Failed to restore session from secure storage: $e');
-      await _clearTokens();
-      return false;
+      // Keep tokens on transient errors — do not force logout.
+      return _accessToken != null && _accessToken!.isNotEmpty;
     }
   }
 
   /// Fast path for notification actions — tokens only, no profile network call.
   Future<bool> restoreTokensOnly() async {
     try {
-      _accessToken = await _storage.read(key: 'aima_access_token');
-      _refreshToken = await _storage.read(key: 'aima_refresh_token');
-      return _accessToken != null && _accessToken!.isNotEmpty;
+      final ok = await AxiosInstance.restoreTokens();
+      _accessToken = AxiosInstance.accessToken;
+      _refreshToken = AxiosInstance.refreshToken;
+      return ok;
     } catch (e) {
       debugPrint('[API] Failed to restore tokens: $e');
       return false;
@@ -286,32 +322,23 @@ class ApiService {
   }
 
   Future<bool> _refresh() async {
-    if (_refreshToken == null) return false;
-    try {
-      final data = await _publicPost('api/Auth/refresh-token', {
-        'refreshToken': _refreshToken,
-      });
-      await _saveTokens('${data['accessToken']}', '${data['refreshToken']}');
-      return true;
-    } catch (_) {
-      return false;
-    }
+    final ok = await AxiosInstance.refreshAccessToken();
+    if (!ok) return false;
+    _accessToken = AxiosInstance.accessToken;
+    _refreshToken = AxiosInstance.refreshToken;
+    return true;
   }
 
   Future<void> _saveTokens(String access, String refresh) async {
+    await AxiosInstance.persistTokens(access: access, refresh: refresh);
     _accessToken = access;
     _refreshToken = refresh;
-    await Future.wait([
-      _storage.write(key: 'aima_access_token', value: access),
-      _storage.write(key: 'aima_refresh_token', value: refresh),
-    ]);
   }
 
   Future<void> _clearTokens() async {
+    await AxiosInstance.clearPersistedTokens();
     _accessToken = null;
     _refreshToken = null;
-    await _storage.delete(key: 'aima_access_token');
-    await _storage.delete(key: 'aima_refresh_token');
   }
 
   // ===========================================================================
@@ -322,7 +349,7 @@ class ApiService {
   Future<Map<String, dynamic>> login(String email, String password) async {
     final response = await _client
         .post(
-          _uri('api/Auth/login'),
+          _uri(ApiRoutes.authLogin),
           headers: const {'Content-Type': 'application/json'},
           body: jsonEncode({
             'email': email,
@@ -349,11 +376,13 @@ class ApiService {
     required String provider,
     required String idToken,
     String? fullName,
+    String? photoUrl,
   }) async {
-    final data = await _publicPost('api/Auth/social', {
+    final data = await _publicPost(ApiRoutes.authSocial, {
       'provider': provider,
       'idToken': idToken,
       if (fullName != null && fullName.isNotEmpty) 'fullName': fullName,
+      if (photoUrl != null && photoUrl.trim().isNotEmpty) 'photoUrl': photoUrl.trim(),
       'deviceInfo': 'Circle Flutter CGM',
     });
     await _saveTokens('${data['accessToken']}', '${data['refreshToken']}');
@@ -371,7 +400,7 @@ class ApiService {
     String? gender,
     String preferredGlucoseUnit = 'mg/dL',
   }) async {
-    final data = await _publicPost('api/Auth/register', {
+    final data = await _publicPost(ApiRoutes.authRegister, {
       'fullName': fullName,
       'email': email,
       'password': password,
@@ -399,7 +428,7 @@ class ApiService {
     required String email,
     required String code,
   }) async {
-    final data = await _publicPost('api/Auth/verify-email', {
+    final data = await _publicPost(ApiRoutes.authVerifyEmail, {
       'email': email,
       'code': code,
     });
@@ -410,20 +439,24 @@ class ApiService {
 
   /// Resend signup email verification code.
   Future<void> resendEmailVerification(String email) => _publicPost(
-        'api/Auth/resend-verification',
+        ApiRoutes.authResendVerification,
         {'email': email},
       ).then((_) {});
 
   /// Send password reset verification code to email.
-  Future<void> forgotPassword(String email) =>
-      _publicPost('api/Auth/forgot-password', {'email': email}).then((_) {});
+  Future<Map<String, dynamic>> forgotPassword(String email) async {
+    final res = await _publicPost(ApiRoutes.authForgotPassword, {
+      'email': email,
+    });
+    return res is Map<String, dynamic> ? res : <String, dynamic>{};
+  }
 
   /// Verify 6-digit password reset code.
   Future<Map<String, dynamic>> verifyResetCode({
     required String email,
     required String code,
   }) async {
-    final res = await _publicPost('api/Auth/verify-reset-code', {
+    final res = await _publicPost(ApiRoutes.authVerifyResetCode, {
       'email': email,
       'code': code,
     });
@@ -436,7 +469,7 @@ class ApiService {
     required String token,
     required String newPassword,
   }) async {
-    await _publicPost('api/Auth/reset-password', {
+    await _publicPost(ApiRoutes.authResetPassword, {
       'email': email,
       'token': token,
       'tokenOrCode': token,
@@ -445,27 +478,38 @@ class ApiService {
   }
 
   /// Change password for currently authenticated user.
-  Future<void> changePassword({
+  Future<Map<String, dynamic>> changePassword({
     String? currentPassword,
     required String newPassword,
   }) async {
-    await post('api/Auth/change-password', {
-      if (currentPassword != null) 'currentPassword': currentPassword,
+    final res = await post(ApiRoutes.authChangePassword, {
+      if (currentPassword != null && currentPassword.isNotEmpty)
+        'currentPassword': currentPassword,
       'newPassword': newPassword,
     });
+    final map = res is Map<String, dynamic> ? res : <String, dynamic>{};
+    final access = map['accessToken']?.toString();
+    final refresh = map['refreshToken']?.toString();
+    if (access != null &&
+        access.isNotEmpty &&
+        refresh != null &&
+        refresh.isNotEmpty) {
+      await _saveTokens(access, refresh);
+    }
+    return map;
   }
 
   /// Logout current session and revoke tokens.
   Future<void> logout() async {
     try {
-      await post('api/Auth/logout', const {});
+      await post(ApiRoutes.authLogout, const {});
     } catch (_) {}
     await _clearTokens();
   }
 
-  /// Permanently delete the user's account.
+  /// Permanently delete the user\'s account.
   Future<void> deleteAccount() async {
-    await delete('api/Auth/account');
+    await delete(ApiRoutes.authAccount);
     await _clearTokens();
   }
 
@@ -475,13 +519,13 @@ class ApiService {
 
   /// Fetch user profile details.
   Future<Map<String, dynamic>> getProfile() async {
-    final res = await get('api/Profile');
+    final res = await get(ApiRoutes.profile);
     return res is Map<String, dynamic> ? res : <String, dynamic>{};
   }
 
   /// Ask the backend-only CGM diet assistant.
   Future<String> askDietAssistant(String message) async {
-    final res = await post('api/DietAssistant/chat', {'message': message});
+    final res = await post(ApiRoutes.dietAssistantChat, {'message': message});
     return (res is Map ? res['answer'] : null)?.toString() ??
         'No answer was returned.';
   }
@@ -506,7 +550,7 @@ class ApiService {
     bool? pushNotificationsEnabled,
     bool? criticalGlucoseAlertsEnabled,
   }) async {
-    final res = await put('api/Profile', {
+    final res = await put(ApiRoutes.profile, {
       'fullName': fullName,
       if (phoneNumber != null) 'phoneNumber': phoneNumber,
       if (dateOfBirth != null) 'dateOfBirth': dateOfBirth,
@@ -538,7 +582,7 @@ class ApiService {
     String filename, {
     String contentType = 'image/jpeg',
   }) async {
-    final request = http.MultipartRequest('POST', _uri('api/Profile/picture'));
+    final request = http.MultipartRequest('POST', _uri(ApiRoutes.profilePicture));
     if (_accessToken != null) {
       request.headers['Authorization'] = 'Bearer $_accessToken';
     }
@@ -584,7 +628,7 @@ class ApiService {
     int? batteryVoltageMv,
     String? firmwareVersion,
   }) async {
-    final res = await post('api/Devices/register', {
+    final res = await post(ApiRoutes.devicesRegister, {
       'deviceName': deviceName,
       'deviceType': deviceType,
       'deviceModel': deviceModel,
@@ -598,19 +642,19 @@ class ApiService {
 
   /// Fetches registered devices for the current user.
   Future<List<dynamic>> getDevices() async {
-    final res = await get('api/Devices');
+    final res = await get(ApiRoutes.devices);
     return res is List ? res : [];
   }
 
   /// Fetches a specific device by ID.
   Future<Map<String, dynamic>> getDevice(int id) async {
-    final res = await get('api/Devices/$id');
+    final res = await get(ApiRoutes.deviceById(id));
     return _map(res);
   }
 
   /// Updates status of a device (e.g. Active, Inactive, Disconnected).
   Future<void> updateDeviceStatus(int id, String status) async {
-    await put('api/Devices/$id/status', {'status': status});
+    await put(ApiRoutes.deviceStatus(id), {'status': status});
   }
 
   /// Activates a device & starts sensor session, saving IDs to secure storage.
@@ -646,9 +690,26 @@ class ApiService {
       throw const ApiException('Server did not return a sensor ID.');
     }
 
+    // Prefer nested sensor_sessions payload; otherwise create/reuse explicitly.
+    var session = sensor['session'];
+    if (session is! Map) {
+      try {
+        session = await activateSensorSession(sensorId: sensorSerial);
+      } catch (_) {
+        session = null;
+      }
+    }
+    if (session is Map) {
+      sensor['session'] = Map<String, dynamic>.from(session);
+    }
+
     await _storage.write(key: 'backend_device_id', value: '$deviceId');
     await _storage.write(key: 'backend_sensor_id', value: '$sensorId');
-    return BackendBinding(deviceId: deviceId, sensorId: sensorId);
+    return BackendBinding(
+      deviceId: deviceId,
+      sensorId: sensorId,
+      session: session is Map ? Map<String, dynamic>.from(session) : null,
+    );
   }
 
   /// Reads stored backend device and sensor binding.
@@ -680,7 +741,7 @@ class ApiService {
       await stopSensor();
     } catch (_) {}
     try {
-      await delete('api/Devices/${binding.deviceId}');
+      await delete(ApiRoutes.deviceById(binding.deviceId));
     } catch (_) {}
     await _storage.delete(key: 'backend_device_id');
     await _storage.delete(key: 'backend_sensor_id');
@@ -699,13 +760,13 @@ class ApiService {
   Future<Map<String, dynamic>> startSensor({
     required int deviceId,
     required String sensorIdentifier,
-    int warmupMinutes = AppConfig.sensorWarmupMinutes,
+    int? warmupMinutes,
     int lifespanDays = 14,
   }) async {
-    final res = await post('api/Sensors/start', {
+    final res = await post(ApiRoutes.sensorsStart, {
       'deviceId': deviceId,
       'sensorIdentifier': sensorIdentifier,
-      'warmupMinutes': warmupMinutes,
+      'warmupMinutes': warmupMinutes ?? AppConfig.sensorWarmupMinutes,
       'lifespanDays': lifespanDays,
     });
     return _map(res);
@@ -714,7 +775,7 @@ class ApiService {
   /// Get active sensor for current user.
   Future<Map<String, dynamic>?> getActiveSensor() async {
     try {
-      final res = await get('api/Sensors/active');
+      final res = await get(ApiRoutes.sensorsActive);
       return res is Map<String, dynamic> ? res : null;
     } catch (_) {
       return null;
@@ -723,7 +784,7 @@ class ApiService {
 
   /// Stop sensor session.
   Future<void> stopSensor({int? sensorId}) async {
-    await post('api/Sensors/stop', {
+    await post(ApiRoutes.sensorsStop, {
       if (sensorId != null) 'sensorId': sensorId,
     });
   }
@@ -734,11 +795,51 @@ class ApiService {
     required double referenceGlucose,
     required String unit,
   }) async {
-    await post('api/Sensors/calibrate', {
+    await post(ApiRoutes.sensorsCalibrate, {
       'sensorId': sensorId,
       'referenceGlucose': referenceGlucose,
       'unit': unit,
     });
+  }
+
+  // ===========================================================================
+  // 4b. SENSOR SESSIONS (warm-up clock in sensor_sessions)
+  // ===========================================================================
+
+  /// Start or reuse a warm-up session for [sensorId] (hardware serial).
+  Future<Map<String, dynamic>> activateSensorSession({
+    required String sensorId,
+    bool replace = true,
+    bool skipWarmup = false,
+  }) async {
+    final res = await post(ApiRoutes.sensorActivate, {
+      'sensorId': sensorId,
+      'replace': replace,
+      'skipWarmup': skipWarmup,
+    });
+    return _map(res);
+  }
+
+  /// Current warming_up / active session for the signed-in user.
+  Future<Map<String, dynamic>?> getSensorSession() async {
+    try {
+      final res = await get(ApiRoutes.sensorSession);
+      return res is Map<String, dynamic> ? res : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Mark warm-up complete after [warmupEndsAt] **and** BLE readiness.
+  Future<Map<String, dynamic>> markSensorSessionReady({
+    required int id,
+    bool bleReady = true,
+  }) async {
+    final res = await post(ApiRoutes.sensorReady, {
+      'id': id,
+      'bleReady': bleReady,
+    });
+    return _map(res);
   }
 
   // ===========================================================================
@@ -751,7 +852,7 @@ class ApiService {
     List<Map<String, dynamic>> rows,
   ) async {
     if (rows.isNotEmpty) {
-      await post('api/Glucose/sync-bulk', {
+      await post(ApiRoutes.glucoseSyncBulk, {
         'sensorId': sensorId,
         'measurements': rows,
       });
@@ -770,7 +871,7 @@ class ApiService {
     String? receivedAt,
     String? source,
   }) async {
-    await post('api/Glucose/measurement', {
+    await post(ApiRoutes.glucoseMeasurement, {
       'sensorId': sensorId,
       'glucoseValue': glucoseValue,
       'measurementTime': measurementTime,
@@ -812,7 +913,7 @@ class ApiService {
       if (minMg != null) 'minMg': minMg,
       if (maxMg != null) 'maxMg': maxMg,
     };
-    final res = await get('api/Glucose/history', query: query);
+    final res = await get(ApiRoutes.glucoseHistory, query: query);
     if (res is List) {
       return {
         'items': res,
@@ -846,7 +947,7 @@ class ApiService {
       if (endDate != null) 'endDate': endDate,
     };
     final res = await get(
-      'api/Glucose/summary',
+      ApiRoutes.glucoseSummary,
       query: query.isEmpty ? {'days': 1} : query,
     );
     return _map(res);
@@ -855,7 +956,7 @@ class ApiService {
   /// Fetch most recent glucose sample.
   Future<Map<String, dynamic>?> getLatestGlucose() async {
     try {
-      final res = await get('api/Glucose/latest');
+      final res = await get(ApiRoutes.glucoseLatest);
       return res is Map<String, dynamic> ? res : null;
     } catch (_) {
       return null;
@@ -881,7 +982,7 @@ class ApiService {
       if (alertType != null) 'alertType': alertType,
       if (unreadOnly != null) 'unreadOnly': unreadOnly.toString(),
     };
-    final res = await get('api/Alerts', query: query);
+    final res = await get(ApiRoutes.alerts, query: query);
     if (res is List) {
       return {
         'items': res,
@@ -916,16 +1017,16 @@ class ApiService {
 
   /// Mark specific alert as read.
   Future<void> markAlertRead(int alertId) async {
-    await put('api/Alerts/$alertId/read', const {});
+    await put(ApiRoutes.alertRead(alertId), const {});
   }
 
   Future<void> clearAlertHistory() async {
-    await _send('DELETE', 'api/Alerts/history');
+    await _send('DELETE', ApiRoutes.alertsHistory);
   }
 
   /// Fetch user-configured alert threshold rules.
   Future<List<dynamic>> getAlertRules() async {
-    final res = await get('api/alert-rules');
+    final res = await get(ApiRoutes.alertRules);
     return res is List ? res : [];
   }
 
@@ -936,7 +1037,7 @@ class ApiService {
     required bool isEnabled,
     String? severity,
   }) async {
-    await post('api/alert-rules', {
+    await post(ApiRoutes.alertRules, {
       'ruleType': ruleType,
       'thresholdValue': thresholdValue,
       'isEnabled': isEnabled,
@@ -958,7 +1059,7 @@ class ApiService {
       if (endDate != null) 'endDate': endDate,
     };
     final res = await get(
-      'api/Reports/detailed',
+      ApiRoutes.reportsDetailed,
       query: query.isEmpty ? null : query,
     );
     return res is Map<String, dynamic> ? res : <String, dynamic>{};
@@ -974,7 +1075,7 @@ class ApiService {
       if (endDate != null) 'endDate': endDate,
     };
     final res = await get(
-      'api/Reports/agp',
+      ApiRoutes.reportsAgp,
       query: query.isEmpty ? null : query,
     );
     return _map(res);
@@ -990,7 +1091,7 @@ class ApiService {
       if (date != null) 'date': date,
     };
     final res = await get(
-      'api/Reports/overnight',
+      ApiRoutes.reportsOvernight,
       query: query.isEmpty ? null : query,
     );
     return res is Map<String, dynamic> ? res : <String, dynamic>{};
@@ -1003,7 +1104,7 @@ class ApiService {
   /// Fetch current family circle details.
   Future<Map<String, dynamic>?> getFamily() async {
     try {
-      final res = await get('api/Family');
+      final res = await get(ApiRoutes.family);
       return res is Map<String, dynamic> ? res : null;
     } catch (_) {
       return null;
@@ -1013,7 +1114,7 @@ class ApiService {
   /// Fetch members in current family circle.
   Future<List<dynamic>> getFamilyMembers() async {
     try {
-      final res = await get('api/Family/members');
+      final res = await get(ApiRoutes.familyMembers);
       return res is List ? res : [];
     } catch (_) {
       return [];
@@ -1022,33 +1123,33 @@ class ApiService {
 
   /// Create a new family circle.
   Future<Map<String, dynamic>> createFamily() async {
-    final res = await post('api/Family/create', const {});
+    final res = await post(ApiRoutes.familyCreate, const {});
     return _map(res);
   }
 
   /// Join existing family circle with referral code.
   Future<void> joinFamily(String inviteCode) async {
-    await post('api/Family/join', {'referralCode': inviteCode});
+    await post(ApiRoutes.familyJoin, {'referralCode': inviteCode});
   }
 
   /// Leave family circle.
   Future<void> leaveFamily() async {
-    await post('api/Family/leave', const {});
+    await post(ApiRoutes.familyLeave, const {});
   }
 
   /// Delete/dissolve entire family circle (for owner/admin).
   Future<void> deleteFamily() async {
-    await delete('api/Family');
+    await delete(ApiRoutes.family);
   }
 
   /// Remove member from family circle.
   Future<void> removeFamilyMember(int memberId) async {
-    await delete('api/Family/members/$memberId');
+    await delete(ApiRoutes.familyMember(memberId));
   }
 
   /// Update family member role.
   Future<void> updateFamilyMemberRole(int memberId, String role) async {
-    await put('api/Family/members/$memberId/role', {'role': role});
+    await put(ApiRoutes.familyMemberRole(memberId), {'role': role});
   }
 
   /// Update family circle alert thresholds (Low and High glucose).
@@ -1056,7 +1157,7 @@ class ApiService {
     double? lowThreshold,
     double? highThreshold,
   }) async {
-    await put('api/Family/thresholds', {
+    await put(ApiRoutes.familyThresholds, {
       if (lowThreshold != null) 'lowThreshold': lowThreshold,
       if (highThreshold != null) 'highThreshold': highThreshold,
     });
@@ -1067,14 +1168,14 @@ class ApiService {
     int memberUserId, {
     required bool receiveAlerts,
   }) async {
-    await put('api/Family/members/$memberUserId/alerts', {
+    await put(ApiRoutes.familyMemberAlerts(memberUserId), {
       'receiveAlerts': receiveAlerts,
     });
   }
 
   /// Get specific family member's weekly report summary.
   Future<Map<String, dynamic>> getFamilyMemberReport(int memberUserId) async {
-    final res = await get('api/Family/members/$memberUserId/report-summary');
+    final res = await get(ApiRoutes.familyMemberReportSummary(memberUserId));
     return _map(res);
   }
 
@@ -1084,31 +1185,31 @@ class ApiService {
 
   /// Check latest application version.
   Future<Map<String, dynamic>> getLatestAppVersion() async {
-    final res = await _publicGet('api/AppVersion/latest');
+    final res = await _publicGet(ApiRoutes.appVersionLatest);
     return _map(res);
   }
 
   /// Fetch educational health articles.
   Future<List<dynamic>> getArticles() async {
-    final res = await _publicGet('api/Articles');
+    final res = await _publicGet(ApiRoutes.articles);
     return res is List ? res : [];
   }
 
   /// Fetch food dictionary items.
   Future<List<dynamic>> getFoodDictionary() async {
-    final res = await _publicGet('api/Dictionaries/foods');
+    final res = await _publicGet(ApiRoutes.dictionariesFoods);
     return res is List ? res : [];
   }
 
   /// Fetch insulin types dictionary.
   Future<List<dynamic>> getInsulinDictionary() async {
-    final res = await _publicGet('api/Dictionaries/insulins');
+    final res = await _publicGet(ApiRoutes.dictionariesInsulins);
     return res is List ? res : [];
   }
 
   /// Fetch mood types dictionary.
   Future<List<dynamic>> getMoodDictionary() async {
-    final res = await _publicGet('api/Dictionaries/moods');
+    final res = await _publicGet(ApiRoutes.dictionariesMoods);
     return res is List ? res : [];
   }
 
@@ -1119,7 +1220,7 @@ class ApiService {
     bool enabled = true,
   }) async {
     try {
-      await post('api/notification-endpoints', {
+      await post(ApiRoutes.notificationEndpoints, {
         'channel': 'Push',
         'address': token,
         'enabled': enabled,
@@ -1138,7 +1239,7 @@ class ApiService {
     String? appVersion,
   }) async {
     try {
-      await post('api/DeviceHardware/log', {
+      await post(ApiRoutes.deviceHardwareLog, {
         if (deviceModel != null) 'deviceModel': deviceModel,
         if (osVersion != null) 'osVersion': osVersion,
         if (bluetoothMacAddress != null)
@@ -1153,29 +1254,29 @@ class ApiService {
 
   // Health & Lifestyle API. Event IDs are generated by the caller so retries are idempotent.
   Future<Map<String, dynamic>> getWellnessReminders() async =>
-      _map(await get('api/wellness/reminders'));
+      _map(await get(ApiRoutes.wellnessReminders));
 
   Future<Map<String, dynamic>> updateWellnessReminders(
     Map<String, dynamic> settings,
-  ) async => _map(await put('api/wellness/reminders', settings));
+  ) async => _map(await put(ApiRoutes.wellnessReminders, settings));
   Future<Map<String, dynamic>> createMealReminderSchedule(
     Map<String, dynamic> schedule,
-  ) async => _map(await post('api/wellness/reminder-schedules', schedule));
+  ) async => _map(await post(ApiRoutes.wellnessReminderSchedules, schedule));
   Future<Map<String, dynamic>> updateMealReminderSchedule(
     int id,
     Map<String, dynamic> schedule,
   ) async => _map(
-    await _send('PATCH', 'api/wellness/reminder-schedules/$id', body: schedule),
+    await _send('PATCH', ApiRoutes.wellnessReminderSchedule(id), body: schedule),
   );
   Future<void> deleteMealReminderSchedule(int id) async =>
-      delete('api/wellness/reminder-schedules/$id');
+      delete(ApiRoutes.wellnessReminderSchedule(id));
 
   Future<Map<String, dynamic>> getWellnessToday({
     String? startUtc,
     String? endUtc,
   }) async => _map(
     await get(
-      'api/wellness/today',
+      ApiRoutes.wellnessToday,
       query: {
         if (startUtc != null) 'startUtc': startUtc,
         if (endUtc != null) 'endUtc': endUtc,
@@ -1184,14 +1285,14 @@ class ApiService {
   );
 
   Future<Map<String, dynamic>> createMeal(Map<String, dynamic> meal) async =>
-      _map(await post('api/wellness/meals', meal));
+      _map(await post(ApiRoutes.wellnessMeals, meal));
   Future<Map<String, dynamic>> getMeals({
     String? from,
     String? to,
     int page = 1,
   }) async => _map(
     await get(
-      'api/wellness/meals',
+      ApiRoutes.wellnessMeals,
       query: {
         if (from != null) 'from': from,
         if (to != null) 'to': to,
@@ -1202,33 +1303,33 @@ class ApiService {
   Future<Map<String, dynamic>> updateMeal(
     int id,
     Map<String, dynamic> meal,
-  ) async => _map(await _send('PATCH', 'api/wellness/meals/$id', body: meal));
-  Future<void> deleteMeal(int id) async => delete('api/wellness/meals/$id');
+  ) async => _map(await _send('PATCH', ApiRoutes.wellnessMeal(id), body: meal));
+  Future<void> deleteMeal(int id) async => delete(ApiRoutes.wellnessMeal(id));
   Future<Map<String, dynamic>> getMealGlucose(int id) async =>
-      _map(await get('api/wellness/meal-glucose/$id'));
+      _map(await get(ApiRoutes.wellnessMealGlucose(id)));
   Future<Map<String, dynamic>> createWater(Map<String, dynamic> water) async =>
-      _map(await post('api/wellness/water', water));
+      _map(await post(ApiRoutes.wellnessWater, water));
   Future<List<dynamic>> getWater({String? from, String? to}) async {
     final data = await get(
-      'api/wellness/water',
+      ApiRoutes.wellnessWater,
       query: {if (from != null) 'from': from, if (to != null) 'to': to},
     );
     return _asList(data);
   }
 
-  Future<void> deleteWater(int id) async => delete('api/wellness/water/$id');
+  Future<void> deleteWater(int id) async => delete(ApiRoutes.wellnessWaterById(id));
   Future<List<dynamic>> getActivities({String? from, String? to}) async {
     final data = await get(
-      'api/wellness/activities',
+      ApiRoutes.wellnessActivities,
       query: {if (from != null) 'from': from, if (to != null) 'to': to},
     );
     return _asList(data);
   }
   Future<Map<String, dynamic>> createActivity(
     Map<String, dynamic> activity,
-  ) async => _map(await post('api/wellness/activities', activity));
+  ) async => _map(await post(ApiRoutes.wellnessActivities, activity));
   Future<void> deleteActivity(int id) async =>
-      delete('api/wellness/activities/$id');
+      delete(ApiRoutes.wellnessActivity(id));
 
   // ===========================================================================
   // Internal Response Parsers
@@ -1251,7 +1352,7 @@ class ApiService {
     try {
       return jsonDecode(response.body);
     } catch (_) {
-      // Nest bootstrap returns plain text "Starting" / "Startup failed: …"
+      // Nest bootstrap returns plain text "Starting" / "Startup failed: ..."
       // before the JSON API is ready — surface that instead of a decode error.
       final plain = response.body.trim();
       if (response.statusCode == 503 && plain.isNotEmpty) {

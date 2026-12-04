@@ -1,6 +1,6 @@
-import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
+﻿import 'package:flutter/material.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ui_perf.dart';
 
 class WelcomeScreen extends StatefulWidget {
   const WelcomeScreen({super.key, required this.onDone});

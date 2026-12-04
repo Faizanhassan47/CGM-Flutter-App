@@ -1,8 +1,8 @@
-import 'package:flutter/material.dart';
+﻿import 'package:flutter/material.dart';
 import '../../services/api_service.dart';
-import '../../core/app_theme.dart';
-import '../../widgets/app_loading.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/widgets/app_loading.dart';
+import '../../core/widgets/page_top_bar.dart';
 import '../../services/notification_service.dart';
 
 class MealRemindersScreen extends StatefulWidget {
@@ -34,8 +34,14 @@ class _MealRemindersScreenState extends State<MealRemindersScreen> {
         schedules = (response['schedules'] as List?) ?? [];
         loading = false;
       });
-    } catch (_) {
-      if (mounted) setState(() => loading = false);
+      // Reschedule on-device meal reminders after load.
+      await _reschedule();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => loading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load meal reminders: $error')),
+      );
     }
   }
 
@@ -131,15 +137,22 @@ class _MealRemindersScreenState extends State<MealRemindersScreen> {
     name.dispose();
     time.dispose();
     if (result == null) return;
-    final row = await widget.api.createMealReminderSchedule({
-      'mealType': 'Custom',
-      'customName': result['name'],
-      'reminderTime': result['time'],
-      'daysOfWeek': '0,1,2,3,4,5,6',
-      'enabled': true,
-    });
-    if (mounted) setState(() => schedules.add(row));
-    await _reschedule();
+    try {
+      final row = await widget.api.createMealReminderSchedule({
+        'mealType': 'Custom',
+        'customName': result['name'],
+        'reminderTime': result['time'],
+        'daysOfWeek': '0,1,2,3,4,5,6',
+        'enabled': true,
+      });
+      if (mounted) setState(() => schedules.add(row));
+      await _reschedule();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not add reminder: $error')),
+      );
+    }
   }
 
   String _displayTime(dynamic value) {
@@ -154,7 +167,7 @@ class _MealRemindersScreenState extends State<MealRemindersScreen> {
   @override
   Widget build(BuildContext context) {
     if (loading) {
-      const body = AppLoadingBody(message: 'Loading…');
+      const body = AppLoadingBody(message: 'Loading...');
       return widget.embedded ? body : const Scaffold(body: body);
     }
     final content = RefreshIndicator(
@@ -292,7 +305,7 @@ class _MealRemindersScreenState extends State<MealRemindersScreen> {
           style: const TextStyle(fontWeight: FontWeight.w700, color: ink),
         ),
         subtitle: Text(
-          '${_displayTime(schedule['reminderTime'])}  •  Every day',
+          '${_displayTime(schedule['reminderTime'])}  ·  Every day',
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
@@ -342,14 +355,21 @@ class _MealRemindersScreenState extends State<MealRemindersScreen> {
     if (confirmed != true) return;
     final id = (schedule['id'] as num?)?.toInt();
     if (id == null) return;
-    await widget.api.deleteMealReminderSchedule(id);
-    if (!mounted) return;
-    setState(() => schedules.remove(schedule));
-    await _reschedule();
-    if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Reminder deleted')));
+    try {
+      await widget.api.deleteMealReminderSchedule(id);
+      if (!mounted) return;
+      setState(() => schedules.remove(schedule));
+      await _reschedule();
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Reminder deleted')));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not delete reminder: $error')),
+      );
+    }
   }
 
   Future<void> _editTime(dynamic schedule) async {
@@ -370,23 +390,30 @@ class _MealRemindersScreenState extends State<MealRemindersScreen> {
         '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
     final id = (schedule['id'] as num?)?.toInt();
     if (id == null) return;
-    final updated = await widget.api.updateMealReminderSchedule(id, {
-      'reminderTime': time,
-    });
-    if (!mounted) return;
-    setState(() {
-      final index = schedules.indexOf(schedule);
-      if (index >= 0) schedules[index] = updated;
-    });
-    await _reschedule();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '${schedule['customName'] ?? schedule['mealType']} time updated',
+    try {
+      final updated = await widget.api.updateMealReminderSchedule(id, {
+        'reminderTime': time,
+      });
+      if (!mounted) return;
+      setState(() {
+        final index = schedules.indexOf(schedule);
+        if (index >= 0) schedules[index] = updated;
+      });
+      await _reschedule();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '${schedule['customName'] ?? schedule['mealType']} time updated',
+          ),
         ),
-      ),
-    );
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not update reminder: $error')),
+      );
+    }
   }
 
   Widget _empty() => const Card(

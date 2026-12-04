@@ -1,7 +1,7 @@
-import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
-import '../../widgets/page_top_bar.dart';
+﻿import 'package:flutter/material.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ui_perf.dart';
+import '../../core/widgets/page_top_bar.dart';
 import '../../services/api_service.dart';
 
 class DietAssistantScreen extends StatefulWidget {
@@ -161,7 +161,7 @@ class _DietAssistantScreenState extends State<DietAssistantScreen> {
         ),
       ),
       const Text(
-        ' • Health & Nutrition Focused',
+        ' â€¢ Health & Nutrition Focused',
         style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
       ),
     ],

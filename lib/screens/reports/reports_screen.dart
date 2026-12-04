@@ -1,15 +1,16 @@
-import 'dart:math' as math;
+﻿import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
-import '../../core/app_theme.dart';
-import '../../core/device_time.dart';
-import '../../core/ui_perf.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/app_error_report.dart';
+import '../../core/utils/device_time.dart';
+import '../../core/utils/ui_perf.dart';
 import '../../services/report_pdf_service.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/app_loading.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/widgets/app_loading.dart';
+import '../../core/widgets/page_top_bar.dart';
 
 class ReportsScreen extends StatefulWidget {
   const ReportsScreen({super.key, required this.controller});
@@ -629,7 +630,8 @@ class _ReportsScreenState extends State<ReportsScreen> {
               'No glucose readings found for this period. Sync your sensor or pick another range.';
         }
       });
-    } catch (e) {
+    } catch (e, stack) {
+      reportAppError('ReportsScreen.load', e, stack);
       // Last-resort: local BLE buffer only.
       final localMg = _localMgValues(
         start,
@@ -665,11 +667,12 @@ class _ReportsScreenState extends State<ReportsScreen> {
           backgroundColor: AppColors.primary,
           ),
         );
-    } catch (error) {
+    } catch (error, stack) {
+      reportAppError('ReportsScreen.exportPdf', error, stack);
       if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-          content: Text('Could not export: $error'),
+          content: const Text('Could not export the report. Try again.'),
           backgroundColor: AppColors.danger,
           ),
         );
@@ -682,7 +685,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
   Widget build(BuildContext context) {
     final m = _metrics;
     final rangeLabel =
-        '${DateFormat('MMM d').format(_startDate)} – ${DateFormat('MMM d, yyyy').format(_endDate)}';
+        '${DateFormat('MMM d').format(_startDate)} — ${DateFormat('MMM d, yyyy').format(_endDate)}';
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -713,7 +716,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
               if (_loading && m == null)
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 48),
-                  child: AppLoadingMark(compact: true, message: 'Loading…'),
+                  child: AppLoadingMark(compact: true, message: 'Loading...'),
                 )
               else if (m != null) ...[
                 if (_loading)
@@ -744,7 +747,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 const SizedBox(height: 10),
                 _secondaryStats(m),
                 const SizedBox(height: 22),
-                _sectionTitle('Time in range', '80–130 mg/dL'),
+                _sectionTitle('Time in range', '80—130 mg/dL'),
                 const SizedBox(height: 12),
                 _rangeCard(m),
                 const SizedBox(height: 22),
@@ -1213,7 +1216,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
             AppColors.warning,
           ),
           row(
-            'In range 80–130',
+            'In range 80—130',
             m.timeInRange == '--' ? '--' : '${m.timeInRange}%',
             AppPalette.hexFF16A34A,
           ),

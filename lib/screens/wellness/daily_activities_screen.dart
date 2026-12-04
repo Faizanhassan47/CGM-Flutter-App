@@ -1,10 +1,10 @@
-import 'package:flutter/material.dart';
+﻿import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import '../../core/app_theme.dart';
-import '../../core/device_time.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/device_time.dart';
 import '../../services/api_service.dart';
 import '../../services/wellness_offline_store.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/widgets/page_top_bar.dart';
 import 'meal_reminders_screen.dart';
 import 'water_reminders_screen.dart';
 
@@ -521,7 +521,7 @@ class _ActivityLogTabState extends State<_ActivityLogTab>
     if (units == 0) return '-';
     final dose = units.toStringAsFixed(units % 1 == 0 ? 0 : 1);
     if (volume == null) return '$dose U';
-    return '$dose U · ${volume.toStringAsFixed(2)} mL';
+    return '$dose U Â· ${volume.toStringAsFixed(2)} mL';
   }
 
   Widget _summaryRow(IconData icon, String title, String count, String chip) {
@@ -707,7 +707,7 @@ class _ActivityLogTabState extends State<_ActivityLogTab>
         final amount = payload['amountMl'];
         return amount == null ? 'From reminder / log' : '$amount mL hydration';
       case 'insulin':
-        return '${payload['name'] ?? ''} Â· ${payload['insulinType'] ?? ''}';
+        return '${payload['name'] ?? ''} Ã‚Â· ${payload['insulinType'] ?? ''}';
       case 'exercise':
         return _cap('${payload['intensity']} intensity');
       default:
@@ -726,7 +726,7 @@ class _ActivityLogTabState extends State<_ActivityLogTab>
       case 'insulin':
         final units = payload['doseUnits'];
         final ml = payload['volumeMl'];
-        return ml == null ? '$units U' : '$units U Â· $ml mL';
+        return ml == null ? '$units U' : '$units U Ã‚Â· $ml mL';
       case 'exercise':
         return '${payload['durationMinutes']} min';
       default:

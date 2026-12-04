@@ -2,10 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import '../core/app_theme.dart';
+import '../core/theme/app_theme.dart';
+import '../core/utils/app_error_report.dart';
+import '../core/widgets/module_error_boundary.dart';
 import '../state/app_controller.dart';
 import 'history/history_screen.dart';
-import 'home/home_screen.dart';
+import '../features/home/presentation/home_screen.dart';
 import 'profile/profile_screen.dart';
 import 'wellness/daily_activities_screen.dart';
 
@@ -49,7 +51,7 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
     super.initState();
     _pillWidths = [for (final tab in _tabs) _widthForLabel(tab.label)];
     _pillController = AnimationController.unbounded(vsync: this, value: 0);
-    // Build other tabs offstage after Home settles so the first tap isn't cold.
+    // Build other tabs offstage after Home settles so the first tap isn\'t cold.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_warmInactiveTabs());
     });
@@ -57,13 +59,17 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
 
   /// Mount History / Activities / Profile while the user is still on Home.
   Future<void> _warmInactiveTabs() async {
-    await Future<void>.delayed(const Duration(milliseconds: 450));
-    for (final index in const [1, 2, 3]) {
-      if (!mounted) return;
-      if (_mountedTabs.contains(index)) continue;
-      setState(() => _mountedTabs.add(index));
-      // Yield so each offstage build gets its own frame budget.
-      await Future<void>.delayed(const Duration(milliseconds: 280));
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      for (final index in const [1, 2, 3]) {
+        if (!mounted) return;
+        if (_mountedTabs.contains(index)) continue;
+        setState(() => _mountedTabs.add(index));
+        // Yield so each offstage build gets its own frame budget.
+        await Future<void>.delayed(const Duration(milliseconds: 280));
+      }
+    } catch (e, stack) {
+      reportAppError('MainShell.warmTabs', e, stack);
     }
   }
 
@@ -95,6 +101,13 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
       setState(() {});
       HapticFeedback.selectionClick();
       _lastHaptic = target;
+      // Refresh avatar/name when opening Profile (DB key → API image proxy).
+      if (target == 3) {
+        unawaitedIsolated(
+          'MainShell.profileTab',
+          widget.controller.loadUserProfile,
+        );
+      }
     }
     if (animate) {
       _pillController.animateTo(
@@ -139,7 +152,7 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
 
   Widget _cachedTab(int index) {
     return _tabCache.putIfAbsent(index, () {
-      return switch (index) {
+      final body = switch (index) {
         0 => HomeScreen(
             key: const ValueKey('tab-home'),
             controller: widget.controller,
@@ -164,6 +177,20 @@ class _MainShellState extends State<MainShell> with SingleTickerProviderStateMix
             tabIndex: 3,
           ),
       };
+      final module = switch (index) {
+        0 => 'HomeTab',
+        1 => 'HistoryTab',
+        2 => 'ActivitiesTab',
+        _ => 'ProfileTab',
+      };
+      return ModuleErrorBoundary(
+        module: module,
+        onRetry: () {
+          _tabCache.remove(index);
+          if (mounted) setState(() {});
+        },
+        child: body,
+      );
     });
   }
 

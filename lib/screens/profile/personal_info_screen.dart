@@ -1,12 +1,13 @@
+﻿import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ui_perf.dart';
+import '../../core/widgets/page_top_bar.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/custom_text_field.dart';
-import '../../widgets/pill_button.dart';
+import '../../core/widgets/custom_text_field.dart';
+import '../../core/widgets/pill_button.dart';
 
 class PersonalInfoScreen extends StatefulWidget {
   const PersonalInfoScreen({super.key, required this.controller});
@@ -143,27 +144,40 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
                           color: AppTheme.lightPurpleBg,
                         ),
                         clipBehavior: Clip.antiAlias,
-                        child: widget.controller.profilePictureUrl != null &&
-                                widget.controller.profilePictureUrl!.isNotEmpty
-                            ? Image.network(
-                                widget.controller.profilePictureUrl!,
-                                width: 86,
-                                height: 86,
-                                fit: BoxFit.cover,
-                                cacheWidth: UiPerf.cachePx(context, 86),
-                                filterQuality: UiPerf.imageFilter(context),
-                                gaplessPlayback: true,
-                                errorBuilder: (_, __, ___) => const Icon(
-                                  Icons.person_outline_rounded,
-                                  color: AppTheme.primaryPurple,
-                                  size: 48,
-                                ),
-                              )
-                            : const Icon(
+                        child: () {
+                          final url = widget.controller
+                              .resolveProfilePictureUrl(
+                            widget.controller.profilePictureUrl,
+                          );
+                          if (url == null || url.isEmpty) {
+                            return const Icon(
+                              Icons.person_outline_rounded,
+                              color: AppTheme.primaryPurple,
+                              size: 48,
+                            );
+                          }
+                          return Image.network(
+                            url,
+                            key: ValueKey(url),
+                            width: 86,
+                            height: 86,
+                            fit: BoxFit.cover,
+                            headers: widget.controller.api.authImageHeaders,
+                            cacheWidth: UiPerf.cachePx(context, 86),
+                            filterQuality: UiPerf.imageFilter(context),
+                            gaplessPlayback: true,
+                            errorBuilder: (_, error, __) {
+                              debugPrint(
+                                '[Avatar] load failed url=$url error=$error',
+                              );
+                              return const Icon(
                                 Icons.person_outline_rounded,
                                 color: AppTheme.primaryPurple,
                                 size: 48,
-                              ),
+                              );
+                            },
+                          );
+                        }(),
                       ),
                     ),
                     Positioned(
@@ -208,7 +222,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
               CustomUnderlineField(
                 controller: phoneController,
                 label: 'Phone number',
-                hintText: 'Enter phone number',
+                hintText: '+1 (123) 456-7890',
                 keyboardType: TextInputType.phone,
               ),
               const SizedBox(height: 28),
@@ -225,7 +239,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
               DropdownButtonFormField<String>(
                 initialValue: selectedGender,
                 decoration: const InputDecoration(labelText: 'Gender'),
-                items: const ['Male', 'Female', 'Other', 'Prefer not to say']
+                items: const ['Male', 'Female', ]
                     .map(
                       (value) =>
                           DropdownMenuItem(value: value, child: Text(value)),
@@ -271,7 +285,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
               const SizedBox(height: 24),
 
               PillButton(
-                variant: PillButtonVariant.cyan,
+                variant: PillButtonVariant.purple,
                 text: 'Save personal information',
                 loading: widget.controller.loading,
                 onPressed: _onSave,
@@ -377,7 +391,7 @@ class _PersonalInfoScreenState extends State<PersonalInfoScreen> {
       );
 
       // UCrop output is JPEG; always send an image/* Content-Type (plain
-      // MultipartFile defaults to application/octet-stream → API 400).
+      // MultipartFile defaults to application/octet-stream â†’ API 400).
       final uploadName = croppedFile.path.toLowerCase().endsWith('.png')
           ? 'avatar.png'
           : 'avatar.jpg';

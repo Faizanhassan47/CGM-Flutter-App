@@ -1,12 +1,12 @@
-import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
+﻿import 'package:flutter/material.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ui_perf.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/pill_button.dart';
+import '../../core/widgets/pill_button.dart';
 import 'pairing_guide_screen.dart';
 
 /// Root gate for authenticated users who have not paired a CGM yet.
-/// Offers pairing guide → device setup, or skip to Home for later setup.
+/// Offers pairing guide â†’ device setup, or skip to Home for later setup.
 class DeviceOnboardingGate extends StatefulWidget {
   const DeviceOnboardingGate({super.key, required this.controller});
   final AppController controller;
@@ -79,7 +79,7 @@ class _DeviceOnboardingGateState extends State<DeviceOnboardingGate> {
               TextButton(
                 onPressed: busy ? null : _skipForLater,
                 child: Text(
-                  _skipping ? 'Opening home…' : 'Skip this, I will set up later',
+                  _skipping ? 'Opening home...' : 'Skip this, I will set up later',
                   style: const TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w600,

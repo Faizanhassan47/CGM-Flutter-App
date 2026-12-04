@@ -1,8 +1,8 @@
-import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
+﻿import 'package:flutter/material.dart';
+import '../../core/theme/app_theme.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/custom_text_field.dart';
-import '../../widgets/pill_button.dart';
+import '../../core/widgets/custom_text_field.dart';
+import '../../core/widgets/pill_button.dart';
 
 class PatientProfileSetupScreen extends StatefulWidget {
   const PatientProfileSetupScreen({super.key, required this.controller});
@@ -258,7 +258,7 @@ class _PatientProfileSetupScreenState extends State<PatientProfileSetupScreen> {
                   labelText: 'Gender',
                   prefixIcon: Icon(Icons.person_search_outlined),
                 ),
-                items: const ['Male', 'Female', 'Other', 'Prefer not to say']
+                items: const ['Male', 'Female']
                     .map(
                       (value) =>
                           DropdownMenuItem(value: value, child: Text(value)),

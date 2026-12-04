@@ -1,15 +1,16 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/app_error_report.dart';
+import '../../core/utils/ui_perf.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/app_loading.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/widgets/app_loading.dart';
+import '../../core/widgets/page_top_bar.dart';
 
 class HistoryScreen extends StatefulWidget {
   const HistoryScreen({
@@ -30,9 +31,9 @@ class HistoryScreen extends StatefulWidget {
 
 class _HistoryScreenState extends State<HistoryScreen> {
   DateTime selectedDate = DateTime.now();
-  String selectedFilter = 'Today'; // 'Today', '7D', '14D', '30D', '300D'
-  late DateTime _weekStartMonday;
-  bool _showAllReadings = false;
+  String selectedFilter = 'Today'; // 'Today', '7D', '14D', '30D', '300D', 'Custom'
+  DateTime? _customFrom;
+  DateTime? _customTo;
   Timer? _telemetryDebounce;
 
   List<GlucoseSample> _serverSamples = [];
@@ -41,16 +42,17 @@ class _HistoryScreenState extends State<HistoryScreen> {
   bool _loadingMore = false;
   int _page = 1;
   bool _hasMore = false;
+  int _totalCount = 0;
   String? _loadError;
 
-  static const _pageSize = 80;
+  /// One page = 100 readings. "Load more" fetches the next page.
+  static const _pageSize = 50;
   final GlobalKey<_ZoomableTrendChartState> _trendChartKey =
       GlobalKey<_ZoomableTrendChartState>();
 
   @override
   void initState() {
     super.initState();
-    _initWeekForDate(DateTime.now());
     // Live SDK ticks only matter for "Today"; longer ranges stay on server pages.
     widget.controller.telemetryRevision.addListener(_onTelemetry);
     unawaited(_loadFromServer());
@@ -88,6 +90,22 @@ class _HistoryScreenState extends State<HistoryScreen> {
 
   (DateTime, DateTime) _rangeForFilter() {
     final now = DateTime.now();
+    if (selectedFilter == 'Custom' &&
+        _customFrom != null &&
+        _customTo != null) {
+      final start = DateUtils.dateOnly(_customFrom!);
+      final endDay = DateUtils.dateOnly(_customTo!);
+      final end = DateTime(
+        endDay.year,
+        endDay.month,
+        endDay.day,
+        23,
+        59,
+        59,
+        999,
+      );
+      return (start, end);
+    }
     if (selectedFilter == 'Today') {
       final start = DateTime(
         selectedDate.year,
@@ -122,6 +140,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
         _loadError = null;
         _page = 1;
         _hasMore = false;
+        _totalCount = 0;
       });
     }
 
@@ -177,10 +196,14 @@ class _HistoryScreenState extends State<HistoryScreen> {
         _serverSummary = summary;
         _page = page;
         _hasMore = historyPage['hasMore'] == true;
+        _totalCount = historyPage['totalCount'] is num
+            ? (historyPage['totalCount'] as num).toInt()
+            : _serverSamples.length;
         _loading = false;
         _loadingMore = false;
       });
-    } catch (e) {
+    } catch (e, stack) {
+      reportAppError('HistoryScreen.load', e, stack);
       if (!mounted) return;
       setState(() {
         _loading = false;
@@ -190,74 +213,38 @@ class _HistoryScreenState extends State<HistoryScreen> {
     }
   }
 
-  void _initWeekForDate(DateTime date) {
-    // In DateTime: Monday = 1, Sunday = 7
-    final weekday = date.weekday;
-    _weekStartMonday = DateUtils.dateOnly(
-      date.subtract(Duration(days: weekday - 1)),
-    );
-  }
-
-  void _onPrevWeek() {
-    setState(() {
-      _weekStartMonday = _weekStartMonday.subtract(const Duration(days: 7));
-      selectedDate = _weekStartMonday.add(const Duration(days: 6));
-      selectedFilter = 'Today';
-      _showAllReadings = false;
-    });
-    _trendChartKey.currentState?.reset(animate: false);
-    unawaited(_loadFromServer());
-  }
-
-  void _onNextWeek() {
-    setState(() {
-      _weekStartMonday = _weekStartMonday.add(const Duration(days: 7));
-      selectedDate = _weekStartMonday;
-      selectedFilter = 'Today';
-      _showAllReadings = false;
-    });
-    _trendChartKey.currentState?.reset(animate: false);
-    unawaited(_loadFromServer());
-  }
-
   Future<void> _openCalendarPicker() async {
-    final picked = await showDatePicker(
+    final result = await showModalBottomSheet<_HistoryCalendarResult>(
       context: context,
-      initialDate: selectedDate,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now().add(const Duration(days: 365)),
-      builder: (context, child) {
-        return Theme(
-          data: Theme.of(context).copyWith(
-            colorScheme: const ColorScheme.light(
-              primary: AppTheme.primaryPurple,
-              onPrimary: AppColors.surface,
-              onSurface: AppTheme.darkPurple,
-            ),
-          ),
-          child: child!,
-        );
-      },
+      isScrollControlled: true,
+      backgroundColor: AppColors.transparent,
+      builder: (context) => _HistoryCalendarSheet(
+        selectedFilter: selectedFilter,
+        selectedDate: selectedDate,
+        customFrom: _customFrom,
+        customTo: _customTo,
+      ),
     );
-    if (picked != null) {
-      setState(() {
-        selectedDate = picked;
-        selectedFilter = 'Today';
-        _initWeekForDate(picked);
-        _showAllReadings = false;
-      });
-      _trendChartKey.currentState?.reset(animate: false);
-      unawaited(_loadFromServer());
-    }
-  }
+    if (result == null || !mounted) return;
 
-  // ignore: unused_element
-  void _onSelectFilter(String filter) {
     setState(() {
-      selectedFilter = filter;
-      if (filter == 'Today') {
-        selectedDate = DateTime.now();
-        _initWeekForDate(selectedDate);
+      if (result.filter != null && result.filter != 'Custom') {
+        selectedFilter = result.filter!;
+        _customFrom = null;
+        _customTo = null;
+        if (result.filter == 'Today') {
+          selectedDate = result.singleDay ?? DateTime.now();
+        }
+      } else if (result.singleDay != null) {
+        selectedDate = result.singleDay!;
+        selectedFilter = 'Today';
+        _customFrom = null;
+        _customTo = null;
+      } else if (result.from != null && result.to != null) {
+        selectedFilter = 'Custom';
+        _customFrom = DateUtils.dateOnly(result.from!);
+        _customTo = DateUtils.dateOnly(result.to!);
+        selectedDate = _customTo!;
       }
     });
     _trendChartKey.currentState?.reset(animate: false);
@@ -299,9 +286,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
     // Chronological for the chart painter.
     final samplesForView = samplesNewestFirst.reversed.toList();
     final hasRealData = samplesForView.isNotEmpty;
-    final readings = _showAllReadings
-        ? samplesNewestFirst
-        : samplesNewestFirst.take(9).toList();
+    // List shows whatever is loaded (100 per page). Chart uses same set.
+    final readings = samplesNewestFirst;
     // Keep denser points so pinch-zoom stays smooth and detailed.
     final lowEnd = UiPerf.isLowEndLayout(context);
     final chartSamples = hasRealData
@@ -365,26 +351,25 @@ class _HistoryScreenState extends State<HistoryScreen> {
     return Scaffold(
       backgroundColor: AppColors.background,
       body: SafeArea(
-        child: RefreshIndicator(
-          color: AppTheme.primaryPurple,
-          onRefresh: () async {
-            await widget.controller.refreshHistory();
-            await _loadFromServer();
-          },
-          child: ListView(
-            cacheExtent: UiPerf.listCacheExtent(context),
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-            children: [
-              _buildTopHeader(),
-              const SizedBox(height: 18),
-              _buildWeekSelectorStrip(),
-              const SizedBox(height: 18),
-              if (_loading)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 36),
-                  child: AppLoadingMark(compact: true, message: 'Loading…'),
-                )
-              else ...[
+        child: AppLoadingOverlay(
+          busy: _loading || _loadingMore,
+          message: _loadingMore
+              ? 'Loading more readings…'
+              : 'Loading history…',
+          child: RefreshIndicator(
+            color: AppTheme.primaryPurple,
+            onRefresh: () async {
+              await widget.controller.refreshHistory();
+              await _loadFromServer();
+            },
+            child: ListView(
+              cacheExtent: UiPerf.listCacheExtent(context),
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+              children: [
+                _buildTopHeader(),
+                const SizedBox(height: 12),
+                _buildSelectedRangeLabel(),
+                const SizedBox(height: 18),
                 if (_loadError != null)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
@@ -410,26 +395,6 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   highTarget,
                   hasRealData: hasRealData,
                 ),
-                if (_hasMore) ...[
-                  const SizedBox(height: 12),
-                  Center(
-                    child: TextButton(
-                      onPressed: _loadingMore
-                          ? null
-                          : () => unawaited(_loadFromServer(append: true)),
-                      child: _loadingMore
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: AppColors.primary,
-                              ),
-                            )
-                          : const Text('Load more readings'),
-                    ),
-                  ),
-                ],
                 const SizedBox(height: 24),
                 if (hasRealData || (summary?['hasData'] == true))
                   _buildDailySummarySection(
@@ -440,9 +405,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     lowest: lowest,
                     lowestTime: lowestTimeStr,
                   ),
+                const SizedBox(height: 24),
               ],
-              const SizedBox(height: 24),
-            ],
+            ),
           ),
         ),
       ),
@@ -464,134 +429,63 @@ class _HistoryScreenState extends State<HistoryScreen> {
     );
   }
 
-  // ===========================================================================
-  // 2. Week Selector Strip (with < and > arrows)
-  // ===========================================================================
-  Widget _buildWeekSelectorStrip() {
-    final daysOfWeek = List.generate(
-      7,
-      (i) => _weekStartMonday.add(Duration(days: i)),
-    );
+  Widget _buildSelectedRangeLabel() {
+    final fmt = DateFormat('MMM d, yyyy');
+    final String text;
+    if (selectedFilter == 'Custom' &&
+        _customFrom != null &&
+        _customTo != null) {
+      text = DateUtils.isSameDay(_customFrom!, _customTo!)
+          ? fmt.format(_customFrom!)
+          : '${fmt.format(_customFrom!)} → ${fmt.format(_customTo!)}';
+    } else if (selectedFilter == 'Today') {
+      text = fmt.format(selectedDate);
+    } else {
+      text = selectedFilter;
+    }
 
-    return Row(
-      children: [
-        // Left Arrow
-        InkWell(
-          onTap: _onPrevWeek,
-          borderRadius: AppRadii.r20,
-          child: Container(
-            width: 36,
-            height: 36,
-            decoration: const BoxDecoration(
-              color: AppColors.primarySoft,
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(
-              Icons.chevron_left_rounded,
-              color: AppColors.primary,
-              size: 22,
-            ),
+    return Material(
+      color: AppColors.transparent,
+      child: InkWell(
+        onTap: _openCalendarPicker,
+        borderRadius: AppRadii.r16,
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.md,
+            vertical: AppSpacing.sm,
           ),
-        ),
-        const SizedBox(width: 6),
-
-        // 7 Days
-        Expanded(
+          decoration: BoxDecoration(
+            color: AppColors.primarySoft,
+            borderRadius: AppRadii.r16,
+            border: Border.all(color: AppColors.primaryBorder),
+          ),
           child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: daysOfWeek.map((day) {
-              final isSelected = DateUtils.isSameDay(day, selectedDate);
-              final dayName = DateFormat('E').format(day).toUpperCase();
-              final dayNum = day.day;
-
-              return Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 2.5),
-                  child: InkWell(
-                    onTap: () {
-                      setState(() {
-                        selectedDate = day;
-                        selectedFilter = 'Today';
-                        _showAllReadings = false;
-                      });
-                      _trendChartKey.currentState?.reset(animate: false);
-                      unawaited(_loadFromServer());
-                    },
-                    borderRadius: AppRadii.r16,
-                    child: AnimatedContainer(
-                      duration: UiPerf.pageTransition(context),
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? AppColors.primary
-                            : AppColors.primarySoft,
-                        borderRadius: BorderRadius.circular(18),
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            dayName,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: isSelected
-                                  ? Colors.white70
-                                  : AppColors.textSecondary,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            '$dayNum',
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w800,
-                              color: isSelected
-                                  ? AppColors.surface
-                                  : AppColors.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Container(
-                            width: 5,
-                            height: 5,
-                            decoration: BoxDecoration(
-                              color: isSelected
-                                  ? AppColors.surface
-                                  : AppColors.primary,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+            children: [
+              const Icon(
+                Icons.calendar_month_outlined,
+                size: 18,
+                color: AppColors.primaryDark,
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              Expanded(
+                child: Text(
+                  text,
+                  style: AppTextStyles.caption.copyWith(
+                    color: AppColors.textPrimary,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-              );
-            }).toList(),
+              ),
+              const Icon(
+                Icons.edit_calendar_outlined,
+                size: 18,
+                color: AppColors.primaryDark,
+              ),
+            ],
           ),
         ),
-        const SizedBox(width: 6),
-
-        // Right Arrow
-        InkWell(
-          onTap: _onNextWeek,
-          borderRadius: AppRadii.r20,
-          child: Container(
-            width: 36,
-            height: 36,
-            decoration: const BoxDecoration(
-              color: AppColors.primarySoft,
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(
-              Icons.chevron_right_rounded,
-              color: AppColors.primary,
-              size: 22,
-            ),
-          ),
-        ),
-      ],
+      ),
     );
   }
 
@@ -645,7 +539,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
           ),
           const SizedBox(height: 2),
           const Text(
-            'Pinch to zoom · drag to pan · double-tap to reset',
+            'Pinch to zoom · Double-tap to reset',
             style: TextStyle(fontSize: 12, color: AppPalette.hexFF8A7D9D),
           ),
           const SizedBox(height: 16),
@@ -708,7 +602,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
     required bool hasRealData,
   }) {
     final dateDisplay = DateFormat('EEEE, MMM d, yyyy').format(selectedDate);
-    final displayed = _showAllReadings ? readings : readings.take(9).toList();
+    final displayed = readings;
 
     return Container(
       padding: AppInsets.all18,
@@ -883,18 +777,18 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 );
               },
             ),
-            if (_showAllReadings || _hasMore || _serverSamples.length > 9) ...[
+            if (_hasMore) ...[
               const SizedBox(height: 12),
               Center(
                 child: TextButton(
-                  onPressed: _loadingMore ? null : _toggleAllReadings,
+                  onPressed: _loadingMore ? null : _loadMoreReadings,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        _showAllReadings
-                            ? 'Show Fewer Readings'
-                            : 'View All Readings',
+                        _totalCount > 0
+                            ? 'Load more (${_serverSamples.length}/$_totalCount)'
+                            : 'Load more',
                         style: const TextStyle(
                           fontSize: 13.5,
                           fontWeight: FontWeight.w700,
@@ -902,14 +796,24 @@ class _HistoryScreenState extends State<HistoryScreen> {
                         ),
                       ),
                       const SizedBox(width: 4),
-                      Icon(
-                        _showAllReadings
-                            ? Icons.keyboard_arrow_up
-                            : Icons.chevron_right,
+                      const Icon(
+                        Icons.expand_more,
                         size: 18,
                         color: AppPalette.hexFF5E2B97,
                       ),
                     ],
+                  ),
+                ),
+              ),
+            ] else if (_serverSamples.length > _pageSize) ...[
+              const SizedBox(height: 8),
+              Center(
+                child: Text(
+                  'Showing all ${_serverSamples.length} readings',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppPalette.hexFF8A7D9D,
                   ),
                 ),
               ),
@@ -920,22 +824,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
     );
   }
 
-  Future<void> _toggleAllReadings() async {
-    if (_showAllReadings) {
-      setState(() => _showAllReadings = false);
-      return;
-    }
-
-    setState(() => _showAllReadings = true);
-    // Cap page fetches on low-end to avoid loading thousands of rows at once.
-    final maxPages = UiPerf.isLowEndLayout(context) ? 3 : 12;
-    var pagesLoaded = 0;
-    while (mounted && _hasMore && pagesLoaded < maxPages) {
-      final previousPage = _page;
-      await _loadFromServer(append: true);
-      pagesLoaded += 1;
-      if (_page == previousPage) break;
-    }
+  /// Fetch the next page of 100 readings from the server.
+  Future<void> _loadMoreReadings() async {
+    if (!_hasMore || _loadingMore) return;
+    await _loadFromServer(append: true);
   }
 
   void _showReadingDetailDialog(
@@ -1047,7 +939,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     style: TextStyle(color: AppPalette.hexFF7E6E91),
                   ),
                   Text(
-                    '${sample.temperature}°C',
+                    '${sample.temperature}Â°C',
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
                 ],
@@ -1301,7 +1193,7 @@ class _ZoomableTrendChartState extends State<_ZoomableTrendChart>
   static const _minScale = 1.0;
   static const _maxScale = 20.0;
 
-  /// scale, focus (0–1)
+  /// scale, focus (0—1)
   final ValueNotifier<Offset> _view = ValueNotifier(const Offset(1, 0.5));
 
   double _gestureBaseScale = 1.0;
@@ -1768,5 +1660,549 @@ class _HistoryTrendPainter extends CustomPainter {
         oldDelegate.lowTarget != lowTarget ||
         oldDelegate.highTarget != highTarget ||
         oldDelegate.lowEnd != lowEnd;
+  }
+}
+
+// =============================================================================
+// Calendar bottom sheet — filters + Single day / From–To
+// =============================================================================
+
+class _HistoryCalendarResult {
+  const _HistoryCalendarResult({
+    this.filter,
+    this.singleDay,
+    this.from,
+    this.to,
+  });
+
+  final String? filter;
+  final DateTime? singleDay;
+  final DateTime? from;
+  final DateTime? to;
+}
+
+class _HistoryCalendarSheet extends StatefulWidget {
+  const _HistoryCalendarSheet({
+    required this.selectedFilter,
+    required this.selectedDate,
+    this.customFrom,
+    this.customTo,
+  });
+
+  final String selectedFilter;
+  final DateTime selectedDate;
+  final DateTime? customFrom;
+  final DateTime? customTo;
+
+  @override
+  State<_HistoryCalendarSheet> createState() => _HistoryCalendarSheetState();
+}
+
+class _HistoryCalendarSheetState extends State<_HistoryCalendarSheet> {
+  static const _filters = <({String id, String label, IconData icon})>[
+    (id: 'Today', label: 'Day', icon: Icons.today_outlined),
+    (id: '7D', label: '7D', icon: Icons.date_range_outlined),
+    (id: '14D', label: '14D', icon: Icons.calendar_view_week_outlined),
+    (id: '30D', label: '30D', icon: Icons.calendar_month_outlined),
+  ];
+
+  late bool _rangeMode;
+  late DateTime _singleDay;
+  DateTime? _from;
+  DateTime? _to;
+  /// In range mode: true = next tap sets From, false = next tap sets To.
+  bool _pickingFrom = true;
+
+  DateTime get _firstDate => DateTime(2020);
+  DateTime get _lastDate => DateUtils.dateOnly(DateTime.now());
+
+  @override
+  void initState() {
+    super.initState();
+    final today = _lastDate;
+    _rangeMode = widget.selectedFilter == 'Custom' &&
+        widget.customFrom != null &&
+        widget.customTo != null &&
+        !DateUtils.isSameDay(widget.customFrom!, widget.customTo!);
+    _singleDay = DateUtils.dateOnly(
+      widget.selectedFilter == 'Custom' && widget.customTo != null
+          ? widget.customTo!
+          : widget.selectedDate,
+    );
+    if (_singleDay.isAfter(today)) _singleDay = today;
+    _from = widget.customFrom != null
+        ? DateUtils.dateOnly(widget.customFrom!)
+        : _singleDay;
+    _to = widget.customTo != null
+        ? DateUtils.dateOnly(widget.customTo!)
+        : _singleDay;
+    _pickingFrom = true;
+  }
+
+  void _applyPreset(String filterId) {
+    Navigator.of(context).pop(_HistoryCalendarResult(filter: filterId));
+  }
+
+  void _applySelection() {
+    if (_rangeMode) {
+      final from = _from;
+      final to = _to;
+      if (from == null || to == null) return;
+      final start = from.isBefore(to) ? from : to;
+      final end = from.isBefore(to) ? to : from;
+      Navigator.of(context).pop(
+        _HistoryCalendarResult(filter: 'Custom', from: start, to: end),
+      );
+      return;
+    }
+    Navigator.of(context).pop(
+      _HistoryCalendarResult(singleDay: _singleDay),
+    );
+  }
+
+  void _onDaySelected(DateTime day) {
+    final picked = DateUtils.dateOnly(day);
+    if (picked.isBefore(_firstDate) || picked.isAfter(_lastDate)) return;
+
+    setState(() {
+      if (_rangeMode) {
+        if (_pickingFrom || _from == null) {
+          _from = picked;
+          _to = null;
+          _pickingFrom = false;
+        } else {
+          _to = picked;
+          if (_from != null && _to!.isBefore(_from!)) {
+            final swap = _from!;
+            _from = _to;
+            _to = swap;
+          }
+          _pickingFrom = true;
+        }
+      } else {
+        _singleDay = picked;
+      }
+    });
+  }
+
+  bool get _canApply {
+    if (_rangeMode) return _from != null && _to != null;
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final fmt = DateFormat('MMM d, yyyy');
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: Container(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.92,
+        ),
+        decoration: const BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: AppSpacing.sm),
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceBorder,
+                  borderRadius: AppRadii.r4,
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  AppSpacing.xl,
+                  AppSpacing.lg,
+                  AppSpacing.xl,
+                  AppSpacing.sm,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Select dates',
+                        style: AppTextStyles.sectionTitle,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close',
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close_rounded),
+                      color: AppColors.textSecondary,
+                    ),
+                  ],
+                ),
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(
+                    AppSpacing.xl,
+                    0,
+                    AppSpacing.xl,
+                    AppSpacing.lg,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Quick filters',
+                        style: AppTextStyles.caption.copyWith(
+                          color: AppColors.textSecondary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.sm),
+                      _buildFilterRow(),
+                      const SizedBox(height: AppSpacing.lg),
+                      Text(
+                        'Calendar',
+                        style: AppTextStyles.caption.copyWith(
+                          color: AppColors.textSecondary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.sm),
+                      _buildModeToggle(),
+                      const SizedBox(height: AppSpacing.md),
+                      if (_rangeMode) ...[
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _DateChip(
+                                label: 'From',
+                                value: _from == null ? 'Select' : fmt.format(_from!),
+                                active: _pickingFrom || _from == null,
+                                onTap: () => setState(() => _pickingFrom = true),
+                              ),
+                            ),
+                            const SizedBox(width: AppSpacing.sm),
+                            Expanded(
+                              child: _DateChip(
+                                label: 'To',
+                                value: _to == null ? 'Select' : fmt.format(_to!),
+                                active: !_pickingFrom && _from != null,
+                                onTap: () {
+                                  if (_from == null) return;
+                                  setState(() => _pickingFrom = false);
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: AppSpacing.sm),
+                        Text(
+                          _pickingFrom || _from == null
+                              ? 'Tap a day for From'
+                              : 'Tap a day for To',
+                          style: AppTextStyles.caption.copyWith(
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ] else
+                        Text(
+                          'Selected: ${fmt.format(_singleDay)}',
+                          style: AppTextStyles.caption.copyWith(
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      const SizedBox(height: AppSpacing.sm),
+                      Theme(
+                        data: Theme.of(context).copyWith(
+                          colorScheme: const ColorScheme.light(
+                            primary: AppColors.primary,
+                            onPrimary: AppColors.surface,
+                            surface: AppColors.surface,
+                            onSurface: AppColors.textPrimary,
+                          ),
+                        ),
+                        child: CalendarDatePicker(
+                          key: ValueKey<String>(
+                            _rangeMode
+                                ? 'range-${_pickingFrom ? 'from' : 'to'}-${_from?.millisecondsSinceEpoch}-${_to?.millisecondsSinceEpoch}'
+                                : 'single-${_singleDay.millisecondsSinceEpoch}',
+                          ),
+                          initialDate: _rangeMode
+                              ? (_pickingFrom
+                                  ? (_from ?? _singleDay)
+                                  : (_to ?? _from ?? _singleDay))
+                              : _singleDay,
+                          firstDate: _firstDate,
+                          lastDate: _lastDate,
+                          currentDate: _lastDate,
+                          onDateChanged: _onDaySelected,
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.md),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton(
+                          onPressed: _canApply ? _applySelection : null,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: AppColors.primary,
+                            foregroundColor: AppColors.surface,
+                            disabledBackgroundColor: AppColors.primaryBorder,
+                            padding: AppInsets.button,
+                            shape: const RoundedRectangleBorder(
+                              borderRadius: AppRadii.r16,
+                            ),
+                          ),
+                          child: Text(
+                            _rangeMode ? 'Apply range' : 'Apply day',
+                            style: AppTextStyles.button,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFilterRow() {
+    return Container(
+      padding: const EdgeInsets.all(AppSpacing.xxs),
+      decoration: BoxDecoration(
+        color: AppColors.background,
+        borderRadius: AppRadii.r28,
+        border: Border.all(color: AppColors.surfaceBorder),
+      ),
+      child: Row(
+        children: [
+          for (final filter in _filters)
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AppSpacing.xxs / 2,
+                ),
+                child: Material(
+                  color: AppColors.transparent,
+                  child: InkWell(
+                    onTap: () => _applyPreset(filter.id),
+                    borderRadius: AppRadii.r22,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: AppSpacing.sm + 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: !_rangeMode &&
+                                widget.selectedFilter == filter.id
+                            ? AppColors.primarySoft
+                            : AppColors.transparent,
+                        borderRadius: AppRadii.r22,
+                        border: !_rangeMode &&
+                                widget.selectedFilter == filter.id
+                            ? Border.all(color: AppColors.primaryBorder)
+                            : null,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            filter.icon,
+                            size: 18,
+                            color: !_rangeMode &&
+                                    widget.selectedFilter == filter.id
+                                ? AppColors.primaryDark
+                                : AppColors.textSecondary,
+                          ),
+                          const SizedBox(height: AppSpacing.xxs),
+                          Text(
+                            filter.label,
+                            style: AppTextStyles.caption.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: !_rangeMode &&
+                                      widget.selectedFilter == filter.id
+                                  ? AppColors.textPrimary
+                                  : AppColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildModeToggle() {
+    return Container(
+      padding: const EdgeInsets.all(AppSpacing.xxs),
+      decoration: BoxDecoration(
+        color: AppColors.background,
+        borderRadius: AppRadii.r28,
+        border: Border.all(color: AppColors.surfaceBorder),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _ModeChip(
+              label: 'Single day',
+              icon: Icons.today_outlined,
+              selected: !_rangeMode,
+              onTap: () => setState(() {
+                _rangeMode = false;
+                _pickingFrom = true;
+              }),
+            ),
+          ),
+          Expanded(
+            child: _ModeChip(
+              label: 'From – To',
+              icon: Icons.date_range_outlined,
+              selected: _rangeMode,
+              onTap: () => setState(() {
+                _rangeMode = true;
+                _from ??= _singleDay;
+                _to ??= _singleDay;
+                _pickingFrom = true;
+              }),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModeChip extends StatelessWidget {
+  const _ModeChip({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: AppColors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: AppRadii.r22,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(
+            vertical: AppSpacing.sm + 2,
+            horizontal: AppSpacing.sm,
+          ),
+          decoration: BoxDecoration(
+            color: selected ? AppColors.primarySoft : AppColors.transparent,
+            borderRadius: AppRadii.r22,
+            border: selected ? Border.all(color: AppColors.primaryBorder) : null,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 18,
+                color: selected
+                    ? AppColors.primaryDark
+                    : AppColors.textSecondary,
+              ),
+              const SizedBox(width: AppSpacing.xs),
+              Flexible(
+                child: Text(
+                  label,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTextStyles.caption.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: selected
+                        ? AppColors.textPrimary
+                        : AppColors.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DateChip extends StatelessWidget {
+  const _DateChip({
+    required this.label,
+    required this.value,
+    required this.active,
+    required this.onTap,
+  });
+
+  final String label;
+  final String value;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: AppColors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: AppRadii.r16,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.md,
+            vertical: AppSpacing.sm,
+          ),
+          decoration: BoxDecoration(
+            color: active ? AppColors.primarySoft : AppColors.background,
+            borderRadius: AppRadii.r16,
+            border: Border.all(
+              color: active ? AppColors.primaryBorder : AppColors.surfaceBorder,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                label,
+                style: AppTextStyles.caption.copyWith(
+                  color: active
+                      ? AppColors.primaryDark
+                      : AppColors.textSecondary,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                value,
+                style: AppTextStyles.body.copyWith(
+                  color: AppColors.textPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }

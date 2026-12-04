@@ -1,9 +1,9 @@
-import 'package:cgm_sdk/cgm_sdk.dart';
+﻿import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/widgets/page_top_bar.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/pill_button.dart';
+import '../../core/widgets/pill_button.dart';
 import '../onboarding/pairing_guide_screen.dart';
 
 class LinkedDeviceScreen extends StatelessWidget {
@@ -95,7 +95,7 @@ class LinkedDeviceScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 8),
                 _buildBullet(
-                  'Sensor Temperature: ${tempVal.toStringAsFixed(1)} °C',
+                  'Sensor Temperature: ${tempVal.toStringAsFixed(1)} Â°C',
                 ),
                 const SizedBox(height: 8),
                 _buildBullet(

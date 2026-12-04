@@ -1,8 +1,8 @@
-import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
+﻿import 'package:flutter/material.dart';
+import '../../core/theme/app_theme.dart';
 import '../../services/api_service.dart';
-import '../../widgets/app_loading.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/widgets/app_loading.dart';
+import '../../core/widgets/page_top_bar.dart';
 import '../../services/notification_service.dart';
 import 'meal_reminders_screen.dart';
 import 'water_reminders_screen.dart';
@@ -75,7 +75,7 @@ class _ReminderSettingsScreenState extends State<ReminderSettingsScreen> {
   @override
   Widget build(BuildContext context) {
     if (loading) {
-      return const Scaffold(body: AppLoadingBody(message: 'Loading…'));
+      return const Scaffold(body: AppLoadingBody(message: 'Loading...'));
     }
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -158,7 +158,7 @@ class _ReminderSettingsScreenState extends State<ReminderSettingsScreen> {
           SwitchListTile(
             title: const Text('Quiet hours'),
             subtitle: Text(
-              '${settings['quietStart']} – ${settings['quietEnd']}',
+              '${settings['quietStart']} — ${settings['quietEnd']}',
             ),
             value: settings['quietHoursEnabled'] == true,
             onChanged: (v) => setState(() => settings['quietHoursEnabled'] = v),
@@ -173,7 +173,7 @@ class _ReminderSettingsScreenState extends State<ReminderSettingsScreen> {
               dense: true,
               title: Text('${s['customName'] ?? s['mealType']}'),
               subtitle: Text(
-                '${s['reminderTime']}  •  ${s['daysOfWeek'] ?? 'Every day'}',
+                '${s['reminderTime']}  â€¢  ${s['daysOfWeek'] ?? 'Every day'}',
               ),
               trailing: Switch(
                 value: s['enabled'] != false,
@@ -236,7 +236,7 @@ class _ReminderSettingsScreenState extends State<ReminderSettingsScreen> {
           const SizedBox(height: 20),
           FilledButton(
             onPressed: saving ? null : _save,
-            child: Text(saving ? 'Saving…' : 'Save reminders'),
+            child: Text(saving ? 'Saving...' : 'Save reminders'),
           ),
         ],
       ),

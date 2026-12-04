@@ -1,9 +1,9 @@
-import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
-import '../../core/device_time.dart';
+﻿import 'package:flutter/material.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/device_time.dart';
 import '../../services/api_service.dart';
-import '../../widgets/app_loading.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/widgets/app_loading.dart';
+import '../../core/widgets/page_top_bar.dart';
 
 class WellnessHistoryScreen extends StatefulWidget {
   const WellnessHistoryScreen({super.key, required this.api});
@@ -94,7 +94,7 @@ class _WellnessHistoryScreenState extends State<WellnessHistoryScreen>
               ],
             ),
             Expanded(child: loading
-          ? const AppLoadingBody(message: 'Loading…')
+          ? const AppLoadingBody(message: 'Loading...')
           : RefreshIndicator(
               color: AppColors.primary,
               onRefresh: _load,
@@ -134,7 +134,7 @@ class _WellnessHistoryScreenState extends State<WellnessHistoryScreen>
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
             subtitle: Text(
-              '${item['foodDescription'] ?? ''}\n${_date(item['occurredAtUtc'])}${carbs == null ? '' : '  •  $carbs g carbs'}',
+              '${item['foodDescription'] ?? ''}\n${_date(item['occurredAtUtc'])}${carbs == null ? '' : '  â€¢  $carbs g carbs'}',
             ),
             isThreeLine: true,
             trailing: PopupMenuButton<String>(

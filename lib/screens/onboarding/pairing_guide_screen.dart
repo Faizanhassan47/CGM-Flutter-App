@@ -1,12 +1,12 @@
 ﻿import 'package:flutter/material.dart';
-import '../../core/app_theme.dart';
-import '../../core/ui_perf.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/ui_perf.dart';
 import '../../state/app_controller.dart';
 import 'device_setup_screen.dart';
 
 /// Shows the apply-sensor guide, then opens device setup if the user finishes it.
 Future<void> openDeviceSetup(BuildContext context, AppController controller) async {
-  // Decode guide images before the route opens so the first page isn't blank/janky.
+  // Decode guide images before the route opens so the first page isn\'t blank/janky.
   await Future.wait([
     for (final asset in const [
       'assets/images/guide_site_abdomen.jpg',

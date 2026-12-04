@@ -1,13 +1,13 @@
-import 'package:flutter/material.dart';
+﻿import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import '../../core/app_theme.dart';
-import '../../core/device_time.dart';
-import '../../core/ui_perf.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/utils/device_time.dart';
+import '../../core/utils/ui_perf.dart';
 import '../../state/app_controller.dart';
-import '../../widgets/app_loading.dart';
-import '../../widgets/custom_text_field.dart';
-import '../../widgets/page_top_bar.dart';
-import '../../widgets/pill_button.dart';
+import '../../core/widgets/app_loading.dart';
+import '../../core/widgets/custom_text_field.dart';
+import '../../core/widgets/page_top_bar.dart';
+import '../../core/widgets/pill_button.dart';
 
 class FamilyCircleScreen extends StatefulWidget {
   const FamilyCircleScreen({super.key, required this.controller});
@@ -326,7 +326,7 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
                     if (snapshot.connectionState == ConnectionState.waiting) {
                       return const SizedBox(
                         height: 250,
-                        child: AppLoadingBody(message: 'Loading…'),
+                        child: AppLoadingBody(message: 'Loading...'),
                       );
                     }
                     if (snapshot.hasError || !snapshot.hasData) {
@@ -850,7 +850,7 @@ class _FamilyCircleScreenState extends State<FamilyCircleScreen> {
                       fit: BoxFit.scaleDown,
                       alignment: Alignment.centerLeft,
                       child: SelectableText(
-                        inviteCode.isEmpty ? 'Loading code…' : inviteCode,
+                        inviteCode.isEmpty ? 'Loading code...' : inviteCode,
                         style: const TextStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.w800,

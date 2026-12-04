@@ -1,9 +1,11 @@
-import 'package:flutter/material.dart';
+﻿import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import '../../core/app_theme.dart';
+import '../../core/theme/app_theme.dart';
 import '../../services/api_service.dart';
-import '../../widgets/app_loading.dart';
-import '../../widgets/page_top_bar.dart';
+import '../../core/utils/app_error_report.dart';
+import '../../core/widgets/app_loading.dart';
+import '../../core/widgets/page_top_bar.dart';
+import '../../services/wellness_notification_actions.dart';
 import '../../services/wellness_offline_store.dart';
 import 'reminder_settings_screen.dart';
 
@@ -27,11 +29,22 @@ class _WellnessScreenState extends State<WellnessScreen> {
   @override
   void initState() {
     super.initState();
+    onWaterLoggedFromNotification = (_) {
+      if (mounted) _load();
+    };
     _load();
   }
 
+  @override
+  void dispose() {
+    if (onWaterLoggedFromNotification != null) {
+      onWaterLoggedFromNotification = null;
+    }
+    super.dispose();
+  }
+
   Future<void> _load() async {
-    await _syncPending();
+    await runIsolated('WellnessScreen.syncPending', _syncPending);
     try {
       final now = DateTime.now().toUtc();
       final start = DateTime(now.year, now.month, now.day).toUtc();
@@ -49,10 +62,11 @@ class _WellnessScreenState extends State<WellnessScreen> {
           loading = false;
           error = null;
         });
-    } catch (e) {
+    } catch (e, stack) {
+      reportAppError('WellnessScreen.load', e, stack);
       if (mounted)
         setState(() {
-          error = '$e';
+          error = 'Could not load wellness data. Pull to refresh.';
           loading = false;
         });
     }
@@ -191,7 +205,7 @@ class _WellnessScreenState extends State<WellnessScreen> {
   @override
   Widget build(BuildContext context) {
     if (loading) {
-      return const Scaffold(body: AppLoadingBody(message: 'Loading…'));
+      return const Scaffold(body: AppLoadingBody(message: 'Loading...'));
     }
     if (error != null)
       return Scaffold(
@@ -285,11 +299,11 @@ class _WellnessScreenState extends State<WellnessScreen> {
             const SizedBox(height: 12),
             Row(
               children: [
-                Expanded(child: _action('＋  Log Meal', _meal, coral)),
+                Expanded(child: _action('ï¼‹  Log Meal', _meal, coral)),
                 const SizedBox(width: 10),
                 Expanded(
                   child: _action(
-                    '＋  Add Water',
+                    'ï¼‹  Add Water',
                     () => _water(250),
                     const Color(0xFFFFEDED),
                   ),
