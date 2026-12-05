@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../../core/theme/app_theme.dart';
+import '../../data/home_repository.dart';
 import '../../../wellness/presentation/meal_reminders_screen.dart';
 import '../../../wellness/presentation/water_reminders_screen.dart';
 import '../../../wellness/presentation/wellness_screen.dart';
@@ -23,13 +24,29 @@ class ReminderHomeCardsState extends State<ReminderHomeCards> {
 
   Future<void> _load() async {
     try {
-      final value = await widget.api.getWellnessToday();
-      final reminders = await widget.api.getWellnessReminders();
+      // Share Home dashboard in-flight / cache — avoid getWellnessToday + reminders.
+      Map<String, dynamic>? value;
+      Map<String, dynamic>? reminders;
+      final repo = HomeRepository.instance;
+      final cached = repo.cached;
+      if (cached?.wellnessToday != null && cached?.wellnessReminders != null) {
+        value = cached!.wellnessToday;
+        reminders = cached.wellnessReminders;
+      } else {
+        try {
+          final dash = await repo.loadDashboard(api: widget.api);
+          value = dash.wellnessToday;
+          reminders = dash.wellnessReminders;
+        } catch (_) {
+          value = await widget.api.getWellnessToday();
+          reminders = await widget.api.getWellnessReminders();
+        }
+      }
       if (!mounted) return;
       setState(() {
         summary = value;
-        mealNext = _nextMeal(reminders['schedules']);
-        waterNext = _nextWater(reminders['settings']);
+        mealNext = _nextMeal(reminders?['schedules']);
+        waterNext = _nextWater(reminders?['settings']);
       });
     } catch (_) {}
   }
@@ -262,7 +279,15 @@ class WellnessHomeCardState extends State<WellnessHomeCard> {
 
   Future<void> _load() async {
     try {
-      final value = await widget.api.getWellnessToday();
+      Map<String, dynamic>? value = HomeRepository.instance.cached?.wellnessToday;
+      if (value == null) {
+        try {
+          value = (await HomeRepository.instance.loadDashboard(api: widget.api))
+              .wellnessToday;
+        } catch (_) {
+          value = await widget.api.getWellnessToday();
+        }
+      }
       if (mounted) setState(() => summary = value);
     } catch (_) {}
   }

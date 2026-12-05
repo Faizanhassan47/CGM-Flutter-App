@@ -49,10 +49,16 @@ class SensorStatusResolver {
         !knownBleSkipsWarmup &&
         dbWarming &&
         effectiveWarmupEnd != null;
-    final hideLive = !sessionActive &&
-        !pastWarmupByAge &&
-        !knownBleSkipsWarmup &&
-        suppressWarmupReadings;
+    // Only hide glucose when warm-up / waiting UI is actually shown.
+    // suppressWarmupReadings alone (stale SDK warmup flag) used to blank Home
+    // after login until pull-to-refresh.
+    final hideLive = showWarmupTimer ||
+        awaitingReady ||
+        (!sessionActive &&
+            !pastWarmupByAge &&
+            !knownBleSkipsWarmup &&
+            dbWarming &&
+            suppressWarmupReadings);
 
     return SensorStatusSnapshot(
       sessionStatus: sessionStatus,
@@ -82,18 +88,7 @@ class SensorStatusResolver {
     required DateTime? sensorLifeStartedAt,
     required int sensorLifeRemainingDays,
   }) {
-    final sessionWarming =
-        SensorSessionStore.isWarmingUp(activeSensorSession);
-    final warmupEnd = sessionWarming ? sensorWarmupEndAt : null;
-    if (warmupEnd != null && DateTime.now().isBefore(warmupEnd)) {
-      final left = warmupEnd.difference(DateTime.now());
-      final h = left.inHours;
-      final m = left.inMinutes.remainder(60);
-      final s = left.inSeconds.remainder(60);
-      final clock =
-          '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
-      return '$greeting · Warm-up $clock';
-    }
+    // Warm-up countdown is on SensorWarmupScreen — Home only shows life left.
     if (wearActivatedAt == null && sensorLifeStartedAt == null) {
       return greeting;
     }

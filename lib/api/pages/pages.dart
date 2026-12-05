@@ -40,5 +40,6 @@ export 'reports.dart';
 export 'signup.dart';
 export 'sleep_monitoring.dart';
 export 'water_reminders.dart';
+export 'warmup.dart';
 export 'wellness.dart';
 export 'wellness_history.dart';

@@ -62,7 +62,8 @@ class HomeReadingCard extends StatelessWidget {
       displayed: controller.homeDisplayedLatest,
       history: controller.history,
     );
-    final warming = controller.suppressWarmupReadings;
+    // Warm-up is gated on SensorWarmupScreen — Home always shows live UI.
+    const warming = false;
     final label = showDisconnectError
         ? 'No sensor'
         : !isBleLive

@@ -14,6 +14,8 @@ import '../services/api_service.dart';
 import '../features/auth/data/google_auth_service.dart';
 import '../services/notification_service.dart';
 import '../services/realtime_hub_service.dart';
+import '../features/home/data/home_dashboard_model.dart';
+import '../features/home/data/home_repository.dart';
 import '../features/home/data/sensor_session_store.dart';
 import '../services/bluetooth_connection_guard.dart';
 import '../services/glucose_upload_queue_store.dart';
@@ -156,6 +158,25 @@ abstract class AppControllerBase extends ChangeNotifier {
       wear == null &&
       _binding == null &&
       activeDevice == null;
+
+  /// New first-wear sensor still in warm-up — root shows [SensorWarmupScreen]
+  /// instead of Home. Known/old BLE (`knownBleSkipsWarmup`) and aged sensors
+  /// skip this gate (devices.service + sensor-sessions.service).
+  bool get needsSensorWarmup {
+    if (needsDeviceSetup) return false;
+    if (!hasPairedSensor &&
+        activeSensorSession == null &&
+        wear == null &&
+        activeSensor == null) {
+      return false;
+    }
+    if (knownBleSkipsWarmup) return false;
+    if (pastWarmupBySensorAge) return false;
+    if (_sessionAlreadyActive) return false;
+    final status = '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
+    if (status == 'warming_up') return true;
+    return isSensorWarming || isAwaitingSensorReady;
+  }
 
 
 
@@ -734,6 +755,8 @@ abstract class AppControllerBase extends ChangeNotifier {
   Future<void> loadActiveDeviceAndSensor();
   /// Hit `sensor_sessions` API and drive Home countdown from DB.
   Future<void> refreshSensorSessionFromDb();
+  /// Apply session payload from Home dashboard without a second HTTP call.
+  Future<void> applyEmbeddedSensorSession(Map<String, dynamic> session);
   Future<void> _clearStaleWarmupPrefsIfPastAge();
   Future<void> _clearDeviceSetupSkipped();
   Future<void> _restoreDeviceSetupSkipped();
@@ -745,6 +768,8 @@ abstract class AppControllerBase extends ChangeNotifier {
   Future<void> _startBluetoothConnectionGuard();
   Future<void> _clearWarmupPrefs(SharedPreferences prefs, {bool cancelNotification = true});
   Future<void> refreshHistory();
+  /// After login / Home open: load recent glucose from DB into Home card.
+  Future<void> ensureHomeReadingsLoaded({bool force = false});
   Future<void> flushPendingUploads();
   Future<void> loadFamily();
   Future<void> loadAlerts({String? severity, String? alertType, int page = 1, int pageSize = 25, bool append = false});

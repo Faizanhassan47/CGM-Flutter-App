@@ -38,7 +38,7 @@ class HomeScreen extends StatelessWidget {
           child: RefreshIndicator(
             color: AppTheme.primaryPurple,
             onRefresh: () async {
-              await controller.refreshSensorSessionFromDb();
+              await controller.ensureHomeReadingsLoaded(force: true);
               await controller.refreshLiveGlucose();
             },
             child: ListView(

@@ -12,6 +12,7 @@ class AppRoutes {
   static const deviceOnboarding = '/device-onboarding';
   static const deviceSetup = '/device-setup';
   static const pairingGuide = '/pairing-guide';
+  static const sensorWarmup = '/sensor-warmup';
 
   // Main
   static const home = '/home';

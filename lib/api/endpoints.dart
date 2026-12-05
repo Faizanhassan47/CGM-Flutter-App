@@ -484,6 +484,15 @@ abstract final class Endpoints {
   );
 
   // ---------------------------------------------------------------------------
+  // Home dashboard (aggregated)
+  // ---------------------------------------------------------------------------
+  static const homeDashboard = ApiEndpoint(
+    method: 'GET',
+    path: 'api/home/dashboard',
+    purpose: 'Aggregated Home: session + glucose + wellness',
+  );
+
+  // ---------------------------------------------------------------------------
   // Legacy (may 404 on New_node)
   // ---------------------------------------------------------------------------
   static const appVersionLatest = ApiEndpoint(
@@ -591,6 +600,7 @@ abstract final class Endpoints {
     notificationEndpointsList,
     notificationEndpoints,
     glucoseHub,
+    homeDashboard,
     appVersionLatest,
     articles,
     dictionariesFoods,

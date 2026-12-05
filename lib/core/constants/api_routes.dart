@@ -120,4 +120,7 @@ class ApiRoutes {
 
   // Realtime
   static String get glucoseHub => Endpoints.glucoseHub.path;
+
+  // Home
+  static String get homeDashboard => Endpoints.homeDashboard.path;
 }

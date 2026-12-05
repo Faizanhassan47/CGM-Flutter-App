@@ -40,6 +40,9 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       try {
         await _syncSensorSession().timeout(const Duration(seconds: 8));
       } catch (_) {}
+      try {
+        await ensureHomeReadingsLoaded().timeout(const Duration(seconds: 12));
+      } catch (_) {}
       return;
     }
     // Load backend device first (keeps binding). Do not wipe local state
@@ -94,6 +97,10 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
         unawaited(_startBluetoothConnectionGuard());
       }
     }
+    // Logout cleared local history — refill Home from glucose API (same as pull).
+    try {
+      await ensureHomeReadingsLoaded().timeout(const Duration(seconds: 12));
+    } catch (_) {}
     _bumpSession();
     _bumpTelemetry();
   }
@@ -375,25 +382,38 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   /// Call on login and whenever Home needs a verified countdown.
   Future<void> refreshSensorSessionFromDb() => _syncSensorSession();
 
+  Future<void> applyEmbeddedSensorSession(Map<String, dynamic> session) =>
+      _syncSensorSession(
+        fromStart: {'session': session},
+        preferEmbedded: true,
+      );
+
   Future<void> _syncSensorSession({
     Map<String, dynamic>? fromStart,
+    bool preferEmbedded = false,
   }) async {
     Map<String, dynamic>? session;
     var serverConfirmed = false;
 
-    // Always verify against sensor_sessions table when online.
-    try {
-      session = await api.getSensorSession();
+    // Dashboard (and similar) already fetched session — skip a second HTTP call.
+    if (preferEmbedded && fromStart?['session'] is Map) {
+      session = Map<String, dynamic>.from(fromStart!['session'] as Map);
       serverConfirmed = true;
-    } on ApiException catch (e) {
-      debugPrint('[Warmup] getSensorSession offline/error: $e');
-      // Network failure only — embedded payload, then local cache.
-      if (fromStart?['session'] is Map) {
-        session = Map<String, dynamic>.from(fromStart!['session'] as Map);
-      } else {
-        session = await SensorSessionStore.load(accountId: _warmupAccountId);
+    } else {
+      // Always verify against sensor_sessions table when online.
+      try {
+        session = await api.getSensorSession();
+        serverConfirmed = true;
+      } on ApiException catch (e) {
+        debugPrint('[Warmup] getSensorSession offline/error: $e');
+        // Network failure only — embedded payload, then local cache.
+        if (fromStart?['session'] is Map) {
+          session = Map<String, dynamic>.from(fromStart!['session'] as Map);
+        } else {
+          session = await SensorSessionStore.load(accountId: _warmupAccountId);
+        }
+        serverConfirmed = false;
       }
-      serverConfirmed = false;
     }
 
     if (session == null) {
@@ -569,6 +589,7 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
     if (_sessionAlreadyActive) {
       await _clearWarmupPrefs(prefs, cancelNotification: false);
       _bumpTelemetry();
+      _bumpSession();
       return;
     }
 
@@ -636,6 +657,8 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
     await _clearWarmupPrefs(prefs, cancelNotification: false);
     await _notifySensorReadyIfNeeded(prefs);
     _bumpTelemetry();
+    // Leave SensorWarmupScreen → Home when session is no longer warming.
+    _bumpSession();
     if (authenticated) {
       unawaited(loadActiveDeviceAndSensor());
     }

@@ -290,13 +290,13 @@ class ApiService
       try {
         return _handle(response);
       } on ApiException catch (e) {
-        // Retry QUEUE_BUSY / RATE_LIMITED using server-suggested backoff.
+        // Retry QUEUE_BUSY only. Global 429 (express-rate-limit) must NOT be
+        // retried quickly — each retry burns the shared IP quota further.
         const maxQueueAttempts = 3;
-        if (e.isRetryablePressure && queueAttempt < maxQueueAttempts) {
+        if (e.isQueueBusy && queueAttempt < maxQueueAttempts) {
           final waitMs = e.retryAfterMs ?? (400 * queueAttempt);
           debugPrint(
-            '[API] ${e.isRateLimited ? 'RATE_LIMITED' : 'QUEUE_BUSY'} on $path '
-            'lane=${e.queueLane ?? '?'} '
+            '[API] QUEUE_BUSY on $path lane=${e.queueLane ?? '?'} '
             '(attempt $queueAttempt/$maxQueueAttempts) — retry in ${waitMs}ms',
           );
           await Future<void>.delayed(Duration(milliseconds: waitMs));
@@ -307,6 +307,11 @@ class ApiService
             query: query,
             retry: retry,
             queueAttempt: queueAttempt + 1,
+          );
+        }
+        if (e.isRateLimited) {
+          debugPrint(
+            '[API] RATE_LIMITED on $path — not retrying (global IP budget)',
           );
         }
         rethrow;
@@ -323,6 +328,7 @@ class ApiService
   }
 
   /// Public auth posts retry briefly on 503 — Hostinger wake + ApiQueue busy.
+  /// Never retry global/auth 429 — that burns the shared IP budget further.
   @override
   Future<dynamic> _publicPost(String path, Object body) async {
     const maxAttempts = 6;
@@ -332,8 +338,8 @@ class ApiService
         headers: const {'Content-Type': 'application/json'},
         body: jsonEncode(body),
       );
-      final retryable = response.statusCode == 503 || response.statusCode == 429;
-      if (!retryable || attempt == maxAttempts) {
+      // Only cold-start / overload 503 is worth retrying. 429 must fail fast.
+      if (response.statusCode != 503 || attempt == maxAttempts) {
         return _handle(response);
       }
       // Cold-start 503 is plain text ("Starting") — do not let JSON decode
@@ -346,7 +352,7 @@ class ApiService
       );
       final waitMs = err.retryAfterMs ?? (900 * attempt);
       debugPrint(
-        '[API] ${response.statusCode} on $path lane=${err.queueLane ?? '?'} '
+        '[API] 503 on $path lane=${err.queueLane ?? '?'} '
         '(attempt $attempt/$maxAttempts) — retry in ${waitMs}ms',
       );
       await Future<void>.delayed(Duration(milliseconds: waitMs));

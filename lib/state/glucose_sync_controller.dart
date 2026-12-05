@@ -371,9 +371,66 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       _appendHistory(mapped);
       final newest = mapped.last;
       _setLatestIfNewer(newest, fromLive: false);
+      // Logout clears Home display — force card from DB after login.
+      if (_homeDisplayedSample?.value == null && newest.value != null) {
+        _maybeUpdateHomeDisplay(newest, force: true);
+      }
       _bumpTelemetry();
     } catch (e) {
       debugPrint('[GLUCOSE] Home server hydrate failed: $e');
+    }
+  }
+
+  /// Login / Home entry: one dashboard HTTP call (session + glucose + wellness)
+  /// with repository cache + in-flight dedupe. Falls back to history-only.
+  Future<void> ensureHomeReadingsLoaded({bool force = false}) async {
+    if (!authenticated) return;
+    HomeRepository.instance.bind(
+      api,
+      accountKey: _warmupAccountId.isEmpty ? null : _warmupAccountId,
+    );
+    try {
+      final dash = await HomeRepository.instance.loadDashboard(force: force);
+      await _applyHomeDashboard(dash);
+    } catch (e) {
+      debugPrint('[HOME] dashboard failed, falling back: $e');
+      await hydrateRecentGlucoseFromServer();
+      try {
+        await refreshSensorSessionFromDb();
+      } catch (_) {}
+    }
+    await restoreLastReadingForHome();
+    _bumpTelemetry();
+  }
+
+  Future<void> _applyHomeDashboard(HomeDashboard dash) async {
+    if (dash.sensorSession != null) {
+      await applyEmbeddedSensorSession(dash.sensorSession!);
+    }
+    if (dash.activeSensor != null && dash.activeSensor!.isNotEmpty) {
+      activeSensor = dash.activeSensor;
+    }
+    final mapped = <GlucoseSample>[];
+    for (final row in dash.historyRows) {
+      final sample = sampleFromServerRow(row);
+      if (sample != null && sample.value != null) mapped.add(sample);
+    }
+    if (mapped.isNotEmpty) {
+      mapped.sort((a, b) => a.measuredAt.compareTo(b.measuredAt));
+      _appendHistory(mapped);
+      final newest = mapped.last;
+      _setLatestIfNewer(newest, fromLive: false);
+      if (_homeDisplayedSample?.value == null && newest.value != null) {
+        _maybeUpdateHomeDisplay(newest, force: true);
+      }
+    } else if (dash.latestReading != null) {
+      final sample = sampleFromServerRow(dash.latestReading!);
+      if (sample != null) {
+        _setLatestIfNewer(sample, fromLive: false);
+        if (_homeDisplayedSample?.value == null) {
+          _maybeUpdateHomeDisplay(sample, force: true);
+        }
+      }
     }
   }
   bool _setLatestIfNewer(GlucoseSample? sample, {bool fromLive = false}) {

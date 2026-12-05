@@ -638,6 +638,7 @@ mixin AuthSessionControllerMixin on AppControllerBase {
       _uploadRetryTimer?.cancel();
       _uploadRetryTimer = null;
       await _clearUploadQueue();
+      HomeRepository.instance.clear();
       // Keep backend_device_id / backend_sensor_id so login can restore the
       // paired sensor offline and auto-reconnect without waiting on API.
       // Never permanently unpair on logout — soft-disconnect BLE only.

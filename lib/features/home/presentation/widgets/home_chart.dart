@@ -10,6 +10,7 @@ import '../../../../core/theme/app_theme.dart';
 import '../../../../core/utils/ui_perf.dart';
 import '../../../../core/widgets/app_loading.dart';
 import '../../../wellness/presentation/daily_activities_screen.dart';
+import '../../data/home_repository.dart';
 import '../../../../state/app_controller.dart';
 import 'live_gauge.dart';
 
@@ -351,6 +352,27 @@ class HomeChartState extends State<HomeChart>
     if (hours > 24) hours = 24;
     final key = forLive ? 'live12h' : 'r$range-h$hours';
     if (_serverKey == key || _loadingServer) return;
+
+    // Seed from Home dashboard (same visit) so we don't always re-fetch history.
+    final dashRows = HomeRepository.instance.cached?.historyRows;
+    if (dashRows != null && dashRows.isNotEmpty && _serverSamples.isEmpty) {
+      final seeded = <GlucoseSample>[];
+      for (final row in dashRows) {
+        final sample = AppController.sampleFromServerRow(row);
+        if (sample != null) seeded.add(sample);
+      }
+      seeded.sort((a, b) => a.measuredAt.compareTo(b.measuredAt));
+      if (seeded.isNotEmpty) {
+        _serverSamples = seeded;
+        _serverKey = key;
+        _pointsCacheKey = null;
+        if (mounted) setState(() {});
+        // Live window: dashboard page is enough. Chart range tabs may still
+        // page denser history when the selected key differs.
+        if (forLive) return;
+      }
+    }
+
     _loadingServer = true;
     if (mounted) setState(() {});
     try {
@@ -450,8 +472,11 @@ class HomeChartState extends State<HomeChart>
         .toIso8601String();
     final found = <DateTime>[];
     try {
-      final today = await widget.api.getWellnessToday(startUtc: from);
-      for (final item in (today['meals'] as List?) ?? const []) {
+      // Prefer Home dashboard cache for today's meals when present.
+      Map<String, dynamic>? today =
+          HomeRepository.instance.cached?.wellnessToday;
+      today ??= await widget.api.getWellnessToday(startUtc: from) as Map<String, dynamic>?;
+      for (final item in (today?['meals'] as List?) ?? const []) {
         final at = DateTime.tryParse(
           '${item['occurredAtUtc'] ?? ''}',
         )?.toLocal();

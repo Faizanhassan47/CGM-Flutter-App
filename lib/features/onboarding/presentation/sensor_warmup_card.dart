@@ -4,9 +4,9 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
-import '../../../../core/constants/app_config.dart';
-import '../../../../core/theme/app_theme.dart';
-import '../../../../core/utils/ui_perf.dart';
+import '../../../core/constants/app_config.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/ui_perf.dart';
 /// Warm-up card with a full local HH:MM:SS countdown (wall-clock based).
 class SensorWarmupCard extends StatefulWidget {
   const SensorWarmupCard({

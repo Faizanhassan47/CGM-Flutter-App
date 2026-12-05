@@ -28,6 +28,7 @@ import 'features/onboarding/presentation/device_onboarding_gate.dart';
 import 'features/onboarding/presentation/device_setup_screen.dart';
 import 'features/onboarding/presentation/pairing_guide_screen.dart';
 import 'features/onboarding/presentation/patient_profile_setup_screen.dart';
+import 'features/onboarding/presentation/sensor_warmup_screen.dart';
 import 'features/onboarding/presentation/welcome_screen.dart';
 import 'features/profile/presentation/diet_assistant_screen.dart';
 import 'features/profile/presentation/family_circle_screen.dart';
@@ -300,6 +301,8 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
             DeviceOnboardingGate(controller: controller),
         AppRoutes.deviceSetup: (_) => DeviceSetupScreen(controller: controller),
         AppRoutes.pairingGuide: (_) => const PairingGuideScreen(),
+        AppRoutes.sensorWarmup: (_) =>
+            SensorWarmupScreen(controller: controller),
         AppRoutes.home: (_) => MainShell(controller: controller),
         AppRoutes.history: (_) => HistoryScreen(controller: controller),
         AppRoutes.alerts: (_) => AlertsScreen(controller: controller),
@@ -377,6 +380,9 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
             screen = PatientProfileSetupScreen(controller: controller);
           } else if (controller.needsDeviceSetup) {
             screen = DeviceOnboardingGate(controller: controller);
+          } else if (controller.needsSensorWarmup) {
+            // New sensor → warm-up page. Known/old BLE skips to Home.
+            screen = SensorWarmupScreen(controller: controller);
           } else {
             screen = MainShell(controller: controller);
           }
