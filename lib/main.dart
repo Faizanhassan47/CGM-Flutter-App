@@ -20,29 +20,29 @@ import 'features/auth/presentation/email_verification_screen.dart';
 import 'features/auth/presentation/forgot_password_screen.dart';
 import 'features/auth/presentation/login_screen.dart';
 import 'features/auth/presentation/signup_screen.dart';
-import 'screens/alerts/alerts_screen.dart';
-import 'screens/app_update_gate.dart';
-import 'screens/history/history_screen.dart';
-import 'screens/main_shell.dart';
-import 'screens/onboarding/device_onboarding_gate.dart';
-import 'screens/onboarding/device_setup_screen.dart';
-import 'screens/onboarding/pairing_guide_screen.dart';
-import 'screens/onboarding/patient_profile_setup_screen.dart';
-import 'screens/onboarding/welcome_screen.dart';
-import 'screens/profile/diet_assistant_screen.dart';
-import 'screens/profile/family_circle_screen.dart';
-import 'screens/profile/linked_device_screen.dart';
-import 'screens/profile/notification_preferences_screen.dart';
-import 'screens/profile/personal_info_screen.dart';
-import 'screens/profile/profile_screen.dart';
-import 'screens/profile/sleep_monitoring_screen.dart';
-import 'screens/reports/reports_screen.dart';
-import 'screens/wellness/daily_activities_screen.dart';
-import 'screens/wellness/meal_reminders_screen.dart';
-import 'screens/wellness/reminder_settings_screen.dart';
-import 'screens/wellness/water_reminders_screen.dart';
-import 'screens/wellness/wellness_history_screen.dart';
-import 'screens/wellness/wellness_screen.dart';
+import 'features/alerts/presentation/alerts_screen.dart';
+import 'features/shell/presentation/app_update_gate.dart';
+import 'features/history/presentation/history_screen.dart';
+import 'features/shell/presentation/main_shell.dart';
+import 'features/onboarding/presentation/device_onboarding_gate.dart';
+import 'features/onboarding/presentation/device_setup_screen.dart';
+import 'features/onboarding/presentation/pairing_guide_screen.dart';
+import 'features/onboarding/presentation/patient_profile_setup_screen.dart';
+import 'features/onboarding/presentation/welcome_screen.dart';
+import 'features/profile/presentation/diet_assistant_screen.dart';
+import 'features/profile/presentation/family_circle_screen.dart';
+import 'features/profile/presentation/linked_device_screen.dart';
+import 'features/profile/presentation/notification_preferences_screen.dart';
+import 'features/profile/presentation/personal_info_screen.dart';
+import 'features/profile/presentation/profile_screen.dart';
+import 'features/profile/presentation/sleep_monitoring_screen.dart';
+import 'features/reports/presentation/reports_screen.dart';
+import 'features/wellness/presentation/daily_activities_screen.dart';
+import 'features/wellness/presentation/meal_reminders_screen.dart';
+import 'features/wellness/presentation/reminder_settings_screen.dart';
+import 'features/wellness/presentation/water_reminders_screen.dart';
+import 'features/wellness/presentation/wellness_history_screen.dart';
+import 'features/wellness/presentation/wellness_screen.dart';
 import 'services/api_service.dart';
 import 'services/app_update_service.dart';
 import 'services/bluetooth_connection_guard.dart';
@@ -78,8 +78,10 @@ Future<void> main() async {
     };
 
     // Keep decoded image memory bounded on ~2GB RAM phones.
-    PaintingBinding.instance.imageCache.maximumSize = 24;
-    PaintingBinding.instance.imageCache.maximumSizeBytes = 24 << 20;
+    // Tighter in release; slightly higher in debug for hot-reload UX.
+    PaintingBinding.instance.imageCache.maximumSize = kReleaseMode ? 16 : 24;
+    PaintingBinding.instance.imageCache.maximumSizeBytes =
+        kReleaseMode ? 16 << 20 : 24 << 20;
 
     try {
       await AppConfig.load();

@@ -50,4 +50,25 @@ class DeviceTime {
     if (at == null) return '';
     return DateFormat('h:mm a').format(at.toLocal());
   }
+
+  /// Profile DOB for display/storage as `YYYY-MM-DD`.
+  ///
+  /// APIs often return `1996-01-16T00:00:00.000Z` — use the calendar date
+  /// prefix only so timezone conversion does not shift the birthday.
+  static String dateOfBirthOnly(dynamic raw) {
+    if (raw == null) return '';
+    if (raw is DateTime) {
+      final y = raw.year.toString().padLeft(4, '0');
+      final m = raw.month.toString().padLeft(2, '0');
+      final d = raw.day.toString().padLeft(2, '0');
+      return '$y-$m-$d';
+    }
+    final text = '$raw'.trim();
+    if (text.isEmpty || text == 'null') return '';
+    final match = RegExp(r'^(\d{4}-\d{2}-\d{2})').firstMatch(text);
+    if (match != null) return match.group(1)!;
+    final parsed = DateTime.tryParse(text);
+    if (parsed == null) return text;
+    return dateOfBirthOnly(parsed);
+  }
 }

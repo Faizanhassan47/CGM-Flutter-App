@@ -1,0 +1,1030 @@
+part of 'app_controller.dart';
+
+mixin GlucoseSyncControllerMixin on AppControllerBase {
+  void _clearHomeDisplayed() {
+    _homeDisplayedSample = null;
+    _homeDisplayedAt = null;
+  }
+  bool _maybeUpdateHomeDisplay(GlucoseSample sample, {bool force = false}) {
+    if (sample.value == null) return false;
+    final now = DateTime.now();
+    if (!force &&
+        _homeDisplayedSample != null &&
+        _homeDisplayedAt != null &&
+        now.difference(_homeDisplayedAt!) < AppControllerBase._homeLiveDisplayInterval) {
+      return false;
+    }
+    _homeDisplayedSample = sample;
+    _homeDisplayedAt = now;
+    return true;
+  }
+  void _ensureHomeDisplayTimer() {
+    _homeDisplayTimer ??= Timer.periodic(const Duration(minutes: 1), (_) {
+      final sample = latest;
+      if (sample?.value == null) return;
+      if (_maybeUpdateHomeDisplay(sample!)) {
+        _bumpTelemetry();
+      }
+    });
+  }
+  Future<List<Map<String, dynamic>>> _readUploadQueue() =>
+      _uploadQueueStore.read();
+
+  Future<void> _writeUploadQueue(List<Map<String, dynamic>> rows) =>
+      _uploadQueueStore.write(rows);
+
+  Future<void> _clearUploadQueue() => _uploadQueueStore.clear();
+
+  void _scheduleBulkUpload({bool forceNow = false}) {
+    if (!authenticated) return;
+    if (forceNow) {
+      _uploadQueueTimer?.cancel();
+      _uploadQueueTimer = null;
+      _uploadRetryTimer?.cancel();
+      _uploadRetryTimer = null;
+      unawaited(flushPendingUploads());
+      return;
+    }
+    // Do not reset an already-running 5‑min window for new samples.
+    _uploadQueueTimer ??= Timer(GlucoseUploadQueueStore.bulkInterval, () {
+      _uploadQueueTimer = null;
+      unawaited(flushPendingUploads());
+    });
+  }
+  void _scheduleFailedRetry() {
+    if (!authenticated) return;
+    _uploadRetryTimer ??= Timer(GlucoseUploadQueueStore.failRetryInterval, () {
+      _uploadRetryTimer = null;
+      unawaited(flushPendingUploads());
+    });
+  }
+  Future<void> restoreLastReadingForHome() async {
+    if (_homeDisplayedSample?.value != null) return;
+    GlucoseSample? seed = latest;
+    if (seed?.value == null) {
+      try {
+        seed = await CgmSdk.latest();
+      } catch (_) {}
+    }
+    if (seed?.value == null && history.isNotEmpty) {
+      for (var i = history.length - 1; i >= 0; i--) {
+        if (history[i].value != null) {
+          seed = history[i];
+          break;
+        }
+      }
+    }
+    if (seed?.value == null) return;
+    latest ??= seed;
+    // force: true so reopen immediately paints the last known value.
+    if (_maybeUpdateHomeDisplay(seed!, force: true)) {
+      _bumpTelemetry();
+    }
+  }
+  Future<void> flushPendingUploads() async {
+    if (!authenticated) return;
+    if (!await _networkReachable()) return;
+    await _flushUploadQueue();
+  }
+  Future<bool> _networkReachable() async {
+    try {
+      final host = Uri.tryParse(AppConfig.apiBaseUrl)?.host;
+      final probe = (host != null && host.isNotEmpty) ? host : 'dns.google';
+      final result = await InternetAddress.lookup(probe)
+          .timeout(const Duration(seconds: 2));
+      return result.isNotEmpty && result.first.rawAddress.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+  Future<void> refreshHistory() async {
+    if (!sdkReady) return;
+    try {
+      history = await CgmSdk.query(
+        from: DateTime.now().subtract(const Duration(hours: 24)),
+        limit: AppControllerBase._maxUiHistory,
+      );
+      _trimHistory();
+      final queried = history.isEmpty ? await CgmSdk.latest() : history.last;
+      final liveFresh = lastLiveAt != null &&
+          DateTime.now().difference(lastLiveAt!) < const Duration(minutes: 10);
+      if (!liveFresh) {
+        latest = queried;
+        // Keep / restore Home last reading after reopen (force if card empty).
+        if (queried != null) {
+          _maybeUpdateHomeDisplay(
+            queried,
+            force: _homeDisplayedSample?.value == null,
+          );
+        }
+      } else {
+        await restoreLastReadingForHome();
+      }
+    } catch (e, stack) {
+      reportAppError('AppController.refreshHistory', e, stack);
+    }
+    // History screen reads the DB; Home must too or Live looks empty after restart.
+    await runIsolated(
+      'AppController.hydrateRecentGlucose',
+      hydrateRecentGlucoseFromServer,
+    );
+    _bumpTelemetry();
+    // Pull-to-refresh: enqueue any local samples, then push the file queue now.
+    if (history.isNotEmpty) {
+      await runIsolated(
+        'AppController.uploadHistory',
+        () => _upload(history),
+      );
+    }
+    await flushPendingUploads();
+  }
+  Future<void> refreshLiveGlucose() async {
+    if (!sdkReady || refreshingLive) return;
+    refreshingLive = true;
+    _suppressDisconnectNotify = true;
+    notifyListeners();
+    _bumpTelemetry();
+    try {
+      if (wear == null && _binding == null) {
+        error = 'No sensor bound. Connect a device first.';
+        return;
+      }
+
+      GlucoseSample? pulled;
+      try {
+        pulled = await CgmSdk.fetchInstantReading();
+        debugPrint(
+          '[Home] instant sensor pull seq=${pulled?.seq} value=${pulled?.value}',
+        );
+      } catch (e) {
+        debugPrint('[Home] instant sensor pull failed: $e');
+      }
+
+      if (pulled?.value != null) {
+        final instant = pulled!;
+        latest = instant;
+        lastLiveAt = DateTime.now();
+        _maybeUpdateHomeDisplay(instant, force: true);
+        _appendHistory([instant]);
+        unawaited(_maybeLocalGlucoseAlert(instant));
+        // Refresh / reload icon: POST live reading to DB instantly every time.
+        await _upload([instant], fromLive: true, forceImmediate: true);
+        await flushPendingUploads();
+        _bumpTelemetry();
+        return;
+      }
+
+      if (_sdkConnection == CgmConnectionState.connected) {
+        try {
+          final info = await CgmSdk.deviceInfo();
+          final prev = deviceStatus;
+          deviceStatus = DeviceStatus(
+            connected: true,
+            batteryMv: info.batteryMv,
+            temperature: prev?.temperature,
+            latestSeq: info.latestSeq,
+            measuring: info.measuring,
+            flashFull: prev?.flashFull ?? false,
+            warmupRemainingMin: prev?.warmupRemainingMin ?? 0,
+            remainingDays: sensorLifeRemainingDays,
+            abnormal: prev?.abnormal,
+          );
+        } catch (e) {
+          debugPrint('[Home] live reload deviceInfo: $e');
+        }
+      }
+
+      // Instant pull failed — fall back to latest SDK sample and force the card.
+      final sample = await CgmSdk.latest();
+      if (sample?.value != null) {
+        latest = sample;
+        lastLiveAt = DateTime.now();
+        _maybeUpdateHomeDisplay(sample!, force: true);
+        await _upload([sample], fromLive: true, forceImmediate: true);
+      } else if (_sdkConnection != CgmConnectionState.connected) {
+        error = 'Sensor is not connected. Keep the phone close and try again.';
+      } else {
+        error =
+            'Sensor did not return a reading yet. Keep the phone close and try again.';
+      }
+      await flushPendingUploads();
+      unawaited(refreshHistory());
+      _bumpTelemetry();
+    } catch (e) {
+      error = 'Could not refresh sensor reading.';
+      debugPrint('[Home] live reload failed: $e');
+    } finally {
+      refreshingLive = false;
+      // Keep suppress briefly so late connecting→connected transitions settle.
+      Future<void>.delayed(const Duration(seconds: 2), () {
+        _suppressDisconnectNotify = false;
+      });
+      notifyListeners();
+      _bumpTelemetry();
+    }
+  }
+  static GlucoseSample? sampleFromServerRow(Map<String, dynamic> row) {
+    final atRaw = row['measurementTime'] ?? row['MeasurementTime'];
+    // API/MySQL times are UTC; show on device region clock.
+    final at = DeviceTime.parseApi(atRaw);
+    if (at == null) return null;
+    final mgRaw = row['glucoseValue'] ?? row['GlucoseValue'];
+    final mg = mgRaw == null ? null : (mgRaw as num).toDouble();
+    return GlucoseSample(
+      wearId: (row['sensorId'] as num?)?.toInt() ??
+          (row['SensorId'] as num?)?.toInt() ??
+          0,
+      seq: (row['sequenceNumber'] as num?)?.toInt() ??
+          (row['SequenceNumber'] as num?)?.toInt() ??
+          0,
+      measuredAt: at,
+      value: mg == null ? null : mg / 18.0182,
+      warmup: false,
+      abnormal: mg == null,
+      source: 'server',
+      temperature: (row['deviceTemperatureC'] as num?)?.toDouble() ??
+          (row['DeviceTemperatureC'] as num?)?.toDouble(),
+      voltage: (row['batteryVoltageMv'] as num?)?.toDouble() ??
+          (row['BatteryVoltageMv'] as num?)?.toDouble(),
+    );
+  }
+  Future<Map<String, dynamic>> fetchGlucoseHistoryPage({
+    required DateTime startUtc,
+    required DateTime endUtc,
+    int page = 1,
+    int pageSize = 50,
+    int? sensorId,
+    double? minMg,
+    double? maxMg,
+  }) {
+    return api.getGlucoseHistory(
+      page: page,
+      pageSize: pageSize,
+      sensorId: sensorId,
+      startUtc: startUtc.toUtc().toIso8601String(),
+      endUtc: endUtc.toUtc().toIso8601String(),
+      minMg: minMg,
+      maxMg: maxMg,
+    );
+  }
+  Future<Map<String, dynamic>> fetchGlucoseSummary({
+    required DateTime startUtc,
+    required DateTime endUtc,
+    int? sensorId,
+  }) {
+    return api.getGlucoseSummary(
+      sensorId: sensorId,
+      startUtc: startUtc.toUtc().toIso8601String(),
+      endUtc: endUtc.toUtc().toIso8601String(),
+    );
+  }
+  void _notifyUiThrottled({bool force = false}) {
+    final now = DateTime.now();
+    if (force) {
+      _uiNotifyTimer?.cancel();
+      _uiNotifyTimer = null;
+      _lastUiNotifyAt = now;
+      _bumpTelemetry();
+      return;
+    }
+    if (_lastUiNotifyAt == null ||
+        now.difference(_lastUiNotifyAt!) >= AppControllerBase._uiNotifyMinInterval) {
+      _uiNotifyTimer?.cancel();
+      _uiNotifyTimer = null;
+      _lastUiNotifyAt = now;
+      _bumpTelemetry();
+      return;
+    }
+    // Trailing edge: flush the latest state after the quiet window.
+    _uiNotifyTimer ??= Timer(
+      AppControllerBase._uiNotifyMinInterval - now.difference(_lastUiNotifyAt!),
+      () {
+        _uiNotifyTimer = null;
+        _lastUiNotifyAt = DateTime.now();
+        _bumpTelemetry();
+      },
+    );
+  }
+  void _trimHistory() {
+    if (history.length <= AppControllerBase._maxUiHistory) return;
+    history = history.sublist(history.length - AppControllerBase._maxUiHistory);
+  }
+  void _appendHistory(Iterable<GlucoseSample> samples) {
+    for (final sample in samples) {
+      final start = history.length > 64 ? history.length - 64 : 0;
+      var replaced = false;
+      for (var i = start; i < history.length; i++) {
+        final existing = history[i];
+        if (existing.wearId == sample.wearId && existing.seq == sample.seq) {
+          history[i] = sample;
+          replaced = true;
+          break;
+        }
+      }
+      if (replaced) continue;
+      if (history.isEmpty ||
+          !sample.measuredAt.isBefore(history.last.measuredAt)) {
+        history.add(sample);
+      } else {
+        history.add(sample);
+        history.sort((a, b) => a.measuredAt.compareTo(b.measuredAt));
+      }
+    }
+    _trimHistory();
+  }
+  bool _isFreshLiveSample(GlucoseSample sample) {
+    if (sample.value == null || sample.abnormal) return false;
+    if (suppressWarmupReadings) return false;
+    if (sample.warmup && isSensorWarming) return false;
+    final source = sample.source.toLowerCase();
+    if (source == 'backfill' || source == 'replay') return false;
+    final age = DateTime.now().difference(sample.measuredAt.toLocal()).abs();
+    return age <= AppControllerBase._liveFreshWindow;
+  }
+  Future<void> hydrateRecentGlucoseFromServer({int hours = 24}) async {
+    if (!authenticated) return;
+    try {
+      // Paginate — API pageSize max is 100; a full day needs multiple pages.
+      final mapped = <GlucoseSample>[];
+      var pageNum = 1;
+      var hasMore = true;
+      while (hasMore && pageNum <= 16) {
+        final page = await api.getGlucoseHistory(
+          hours: hours,
+          page: pageNum,
+          pageSize: 50,
+        );
+        final rawItems = page['items'];
+        if (rawItems is List) {
+          for (final row in rawItems) {
+            if (row is! Map) continue;
+            final sample = sampleFromServerRow(Map<String, dynamic>.from(row));
+            if (sample != null && sample.value != null) mapped.add(sample);
+          }
+        }
+        hasMore = page['hasMore'] == true;
+        pageNum++;
+        if (rawItems is! List || rawItems.isEmpty) break;
+      }
+      if (mapped.isEmpty) return;
+      mapped.sort((a, b) => a.measuredAt.compareTo(b.measuredAt));
+      _appendHistory(mapped);
+      final newest = mapped.last;
+      _setLatestIfNewer(newest, fromLive: false);
+      _bumpTelemetry();
+    } catch (e) {
+      debugPrint('[GLUCOSE] Home server hydrate failed: $e');
+    }
+  }
+  bool _setLatestIfNewer(GlucoseSample? sample, {bool fromLive = false}) {
+    if (sample == null || sample.value == null) return false;
+    if (fromLive) {
+      // Excel pocket-fill also arrives on the glucose stream — do not treat as Live.
+      if (!_isFreshLiveSample(sample)) return false;
+      latest = sample;
+      lastLiveAt = DateTime.now();
+      // Home card advances every 5 minutes; refresh icon / pull forces instantly.
+      return _maybeUpdateHomeDisplay(sample);
+    }
+    final liveFresh = lastLiveAt != null &&
+        DateTime.now().difference(lastLiveAt!) < AppControllerBase._liveFreshWindow;
+    // While live BLE is fresh, Home card is owned by the 5‑min live cadence —
+    // do not let watch/history backfill rewrite the live number.
+    if (liveFresh) return false;
+    if (_isFreshLiveSample(sample)) {
+      latest = sample;
+      return _maybeUpdateHomeDisplay(sample);
+    }
+    final current = latest;
+    if (current == null || current.value == null) {
+      latest = sample;
+      return _maybeUpdateHomeDisplay(sample);
+    }
+    if (sample.wearId == current.wearId && sample.seq < current.seq) {
+      return false;
+    }
+    if (sample.seq > current.seq ||
+        !sample.measuredAt.isBefore(current.measuredAt)) {
+      latest = sample;
+      return _maybeUpdateHomeDisplay(sample);
+    }
+    return false;
+  }
+  DateTime? get lastReadingDisplayAt {
+    final sample = homeDisplayedLatest;
+    if (sample != null && _isFreshLiveSample(sample)) {
+      // Prefer sensor UTCâ†’local so it matches History / DB PakistanTime.
+      return sample.measuredAt.toLocal();
+    }
+    return sample?.measuredAt.toLocal() ??
+        _homeDisplayedAt?.toLocal() ??
+        lastLiveAt?.toLocal();
+  }
+  void _applySdkConnection(CgmConnectionState value) {
+    final previousSdk = _sdkConnection;
+    _sdkConnection = value;
+
+    if (value == CgmConnectionState.connected) {
+      _connectionHoldTimer?.cancel();
+      _connectionHoldTimer = null;
+      final wasUiConnected = connection == CgmConnectionState.connected;
+      connection = value;
+      if (!wasUiConnected) _bumpTelemetry();
+      if (previousSdk != CgmConnectionState.connected) {
+        unawaited(flushPendingUploads());
+      }
+      return;
+    }
+
+    // No bound sensor / scanning: reflect immediately (not a flap).
+    final hasBoundSensor =
+        wear != null || _binding != null || activeDevice != null;
+    if (value == CgmConnectionState.scanning || !hasBoundSensor) {
+      _connectionHoldTimer?.cancel();
+      _connectionHoldTimer = null;
+      if (connection != value) {
+        connection = value;
+        _bumpTelemetry();
+      }
+      return;
+    }
+
+    // SDK often disconnects briefly for backfill / collection restart / app reopen.
+    // Keep Connected or Reconnecting UI so Home still shows the last reading
+    // instead of a false "Device is not connected" flash.
+    final softDrop = value == CgmConnectionState.reconnecting ||
+        value == CgmConnectionState.disconnected ||
+        value == CgmConnectionState.connecting;
+    if (hasBoundSensor && softDrop) {
+      if (connection == CgmConnectionState.connected ||
+          connection == CgmConnectionState.reconnecting) {
+        if (connection == CgmConnectionState.connected) {
+          // Stay on Connected during the grace window.
+        } else {
+          // Already reconnecting after reopen — keep that label.
+        }
+        _connectionHoldTimer ??= Timer(AppControllerBase._connectionHold, () {
+          _connectionHoldTimer = null;
+          if (_sdkConnection == CgmConnectionState.connected) return;
+          final prevUi = connection;
+          connection = _sdkConnection;
+          _bumpTelemetry();
+          _maybeNotifySensorDisconnect(prevUi, connection);
+        });
+        return;
+      }
+      // Cold start: show Reconnecting (not hard disconnect) until BLE returns.
+      if (connection != CgmConnectionState.reconnecting) {
+        connection = CgmConnectionState.reconnecting;
+        _bumpTelemetry();
+      }
+      _connectionHoldTimer ??= Timer(AppControllerBase._connectionHold, () {
+        _connectionHoldTimer = null;
+        if (_sdkConnection == CgmConnectionState.connected) return;
+        final prevUi = connection;
+        connection = _sdkConnection;
+        _bumpTelemetry();
+        _maybeNotifySensorDisconnect(prevUi, connection);
+      });
+      return;
+    }
+
+    if (connection != value) {
+      final prevUi = connection;
+      connection = value;
+      _bumpTelemetry();
+      _maybeNotifySensorDisconnect(prevUi, value);
+    }
+  }
+  void _maybeNotifySensorDisconnect(
+    CgmConnectionState previousUi,
+    CgmConnectionState next,
+  ) {
+    // Never alarm when nothing was paired, or while still mid-reconnect after reopen.
+    if (!hasPairedSensor || showSensorDisconnectedError) return;
+    final lostLink = next == CgmConnectionState.disconnected;
+    if (!sensorAlerts ||
+        _suppressDisconnectNotify ||
+        previousUi == CgmConnectionState.disconnected ||
+        !lostLink) {
+      return;
+    }
+    unawaited(
+      NotificationService.instance.showLocalAlert(
+        title: 'Sensor disconnected',
+        body: 'Circle lost the CGM connection. Open the app to reconnect.',
+        payload: 'sensor:disconnected',
+      ),
+    );
+  }
+  void _attachSdkStreams() {
+    _connectionSub ??= CgmSdk.connectionState.listen(_applySdkConnection);
+    _statusSub ??= CgmSdk.deviceStatus.listen((value) {
+      deviceStatus = value;
+      _notifyUiThrottled();
+    });
+    _progressSub ??= CgmSdk.progress.listen((value) {
+      progressText = '${value.kind}: ${value.done}/${value.total}';
+      final done = value.done >= value.total;
+      final now = DateTime.now();
+      if (done ||
+          _lastProgressNotifyAt == null ||
+          now.difference(_lastProgressNotifyAt!) >=
+              const Duration(seconds: 1)) {
+        _lastProgressNotifyAt = now;
+        _notifyUiThrottled(force: done);
+      }
+    });
+    _errorSub ??= CgmSdk.error.listen((value) {
+      error = '${value.code}: ${value.message}';
+      notifyListeners();
+    });
+    _watchSub ??=
+        CgmSdk.watch(
+          from: DateTime.now().subtract(const Duration(hours: 24)),
+        ).listen((samples) async {
+          if (samples.isEmpty) return;
+          _appendHistory(samples);
+          final newest = history.isEmpty ? null : history.last;
+          final shown = _setLatestIfNewer(newest, fromLive: false);
+          // Background hydrate — only rebuild UI when Home card actually changes.
+          if (shown) _notifyUiThrottled();
+          await _upload(samples, fromLive: false);
+        });
+    _glucoseSub ??= CgmSdk.glucose.listen((sample) {
+      final shown = _setLatestIfNewer(sample, fromLive: true);
+      _appendHistory([sample]);
+      // Collect every minute silently; Home card is 5‑min / reload gated.
+      if (shown) _notifyUiThrottled(force: true);
+      // After countdown: promote session only once BLE reports ready.
+      if (isAwaitingSensorReady || isSensorWarming) {
+        unawaited(checkWarmupFinished());
+      }
+      unawaited(_maybeLocalGlucoseAlert(sample));
+      // Live glucose samples arrive on this stream independently of the
+      // historical/watch stream. Upload them immediately so a live reading
+      // cannot remain visible only on the device.
+      unawaited(_upload([sample], fromLive: true));
+    });
+    _ensureHomeDisplayTimer();
+  }
+  Future<void> _maybeLocalGlucoseAlert(GlucoseSample sample) async {
+    if (!criticalAlerts) return;
+    // No glucose alerts during warm-up or while waiting for BLE readiness.
+    if (suppressWarmupReadings) return;
+    if (sample.value == null || sample.abnormal) return;
+    final mgdl = displayMgDl(sample);
+    if (mgdl == null) return;
+
+    late final String type;
+    late final String title;
+    late final String severity;
+    late final Duration cooldown;
+    if (mgdl <= urgentLowThreshold) {
+      type = 'UrgentLow';
+      title = 'Critical urgent low glucose';
+      severity = 'critical';
+      cooldown = const Duration(minutes: 3);
+    } else if (mgdl >= urgentHighThreshold) {
+      type = 'UrgentHigh';
+      title = 'Critical urgent high glucose';
+      severity = 'critical';
+      cooldown = const Duration(minutes: 3);
+    } else if (mgdl < targetLow) {
+      type = 'LowGlucose';
+      title = 'Low glucose';
+      severity = 'warning';
+      cooldown = const Duration(minutes: 5);
+    } else if (mgdl > targetHigh) {
+      type = 'HighGlucose';
+      title = 'High glucose';
+      severity = 'warning';
+      cooldown = const Duration(minutes: 5);
+    } else {
+      return;
+    }
+
+    final now = DateTime.now();
+    if (_lastLocalAlertType == type &&
+        _lastLocalAlertAt != null &&
+        now.difference(_lastLocalAlertAt!) < cooldown) {
+      return;
+    }
+    _lastLocalAlertType = type;
+    _lastLocalAlertAt = now;
+
+    final body =
+        '${mgdl.toStringAsFixed(0)} mg/dL is outside your target range.';
+    // Local heads-up first — do not wait for FCM / AlertQueue.
+    unawaited(
+      NotificationService.instance.showLocalAlert(
+        title: title,
+        body: body,
+        payload: 'glucose:$type',
+      ),
+    );
+    debugPrint('[ALERT-LOCAL] $type mg=${mgdl.toStringAsFixed(0)} instant');
+    _localGlucoseAlerts.insert(0, {
+      'id': 'glucose:$type:${now.millisecondsSinceEpoch}',
+      'title': title,
+      'message': body,
+      'severity': severity,
+      'timestamp': now.toIso8601String(),
+      'isRead': false,
+    });
+    alerts = [
+      ..._localGlucoseAlerts,
+      ...alerts.where(
+        (item) => '${item['id'] ?? ''}'.startsWith('glucose:') == false,
+      ),
+    ];
+    notifyListeners();
+  }
+  Future<BackendBinding?> _ensureBinding(WearInfo wear) async {
+    final existing = _binding ?? await api.storedBinding();
+    if (existing != null) {
+      _binding = existing;
+      return existing;
+    }
+    try {
+      _binding = await api.activateDevice(
+        deviceSerial: wear.transmitterSn ?? wear.deviceId,
+        sensorSerial: wear.sensorSn ?? wear.deviceId,
+        form: wear.form,
+        bluetoothName: wear.bleId,
+        batteryMv: deviceStatus?.batteryMv,
+      );
+      return _binding;
+    } catch (e) {
+      debugPrint('[GLUCOSE-UPLOAD] binding failed: $e');
+      return null;
+    }
+  }
+  static double? displayMgDl(GlucoseSample sample) {
+    final raw = sample.value;
+    if (raw == null) return null;
+    final mg = raw > 30 ? raw : raw * 18.0182;
+    if (mg < 20 || mg > 600) return null;
+    return double.parse(mg.toStringAsFixed(1));
+  }
+  Future<void> _upload(
+    List<GlucoseSample> samples, {
+    bool fromLive = false,
+    /// Home/History refresh: POST live reading to DB right now (skip 5‑min wait).
+    bool forceImmediate = false,
+  }) async {
+    if (!authenticated) {
+      debugPrint('[GLUCOSE-UPLOAD] skipped: not authenticated');
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    final currentWear = wear ?? await CgmSdk.currentWear();
+    if (currentWear == null) {
+      debugPrint('[GLUCOSE-UPLOAD] skipped: no current wear');
+      return;
+    }
+    final binding = await _ensureBinding(currentWear);
+    if (binding == null) {
+      debugPrint('[GLUCOSE-UPLOAD] skipped: no backend sensor binding');
+      return;
+    }
+    final key = 'uploaded_seq_${currentWear.wearId}';
+    final lastSeq = prefs.getInt(key) ?? -1;
+    // Live frames: normal → file queue (5 min). Refresh → POST instantly.
+    if (fromLive) {
+      final wearSamples =
+          samples.where((x) => x.wearId == currentWear.wearId).toList();
+      final live = wearSamples
+          .where(
+            (x) =>
+                x.value != null &&
+                !x.abnormal &&
+                !suppressWarmupReadings &&
+                (!x.warmup || !isSensorWarming) &&
+                (forceImmediate || _isFreshLiveSample(x)),
+          )
+          .toList();
+      final liveSeqs = {for (final s in live) s.seq};
+      for (final sample in wearSamples) {
+        if (liveSeqs.contains(sample.seq)) continue;
+        debugPrint(
+          '[GLUCOSE-LIVE] skip seq=${sample.seq} '
+          'warmup=${sample.warmup} backendWarming=$isSensorWarming '
+          'abnormal=${sample.abnormal} source=${sample.source} '
+          'value=${sample.value}',
+        );
+      }
+      if (live.isNotEmpty && forceImmediate) {
+        // User refresh: send live reading to DB immediately, every time.
+        for (final sample in live) {
+          final mg = displayMgDl(sample);
+          if (mg == null) continue;
+          final measurementTime = _exactMeasurementTimeUtc(sample);
+          final receivedAt = DateTime.now().toUtc().toIso8601String();
+          try {
+            await api.saveMeasurement(
+              sensorId: binding.sensorId,
+              glucoseValue: mg,
+              measurementTime: measurementTime,
+              sequenceNumber: sample.seq & 0xffff,
+              we1CurrentNa: sample.rawCurrent,
+              deviceTemperatureC: sample.temperature,
+              batteryVoltageMv: sample.voltage?.round(),
+              receivedAt: receivedAt,
+              source: 'live',
+            );
+            final seq = sample.seq & 0xffff;
+            if (seq > lastSeq) await prefs.setInt(key, seq);
+            debugPrint(
+              '[GLUCOSE-LIVE] IMMEDIATE OK seq=$seq mg=$mg '
+              'sensor=${binding.sensorId}',
+            );
+          } catch (e) {
+            debugPrint(
+              '[GLUCOSE-LIVE] IMMEDIATE FAIL seq=${sample.seq} → queue: $e',
+            );
+            await _enqueueUploadRows(binding.sensorId, [sample]);
+          }
+        }
+      } else if (live.isNotEmpty) {
+        await _enqueueUploadRows(binding.sensorId, live);
+        final highest = live
+            .map((s) => s.seq & 0xffff)
+            .fold<int>(lastSeq, (a, b) => b > a ? b : a);
+        if (highest > lastSeq) await prefs.setInt(key, highest);
+        debugPrint(
+          '[GLUCOSE-LIVE] queued ${live.length} live sample(s) '
+          'sensor=${binding.sensorId}',
+        );
+      }
+      // Non-fresh frames on the glucose stream (Excel fill) still go to the queue.
+      final fill = samples
+          .where(
+            (x) =>
+                x.wearId == currentWear.wearId &&
+                x.value != null &&
+                !x.abnormal &&
+                !suppressWarmupReadings &&
+                (!x.warmup || !isSensorWarming) &&
+                !_isFreshLiveSample(x) &&
+                !liveSeqs.contains(x.seq),
+          )
+          .toList();
+      if (fill.isNotEmpty) {
+        await _enqueueUploadRows(binding.sensorId, fill);
+        final highest = fill
+            .map((s) => s.seq & 0xffff)
+            .fold<int>(lastSeq, (a, b) => b > a ? b : a);
+        if (highest > lastSeq) await prefs.setInt(key, highest);
+      }
+      return;
+    }
+
+    if (suppressWarmupReadings) {
+      debugPrint('[GLUCOSE-UPLOAD] skipped: sensor still warming up / awaiting ready');
+      return;
+    }
+
+    final pending =
+        samples
+            .where(
+              (x) => x.wearId == currentWear.wearId && x.seq > lastSeq,
+            )
+            .toList()
+          ..sort((a, b) => a.seq.compareTo(b.seq));
+    debugPrint(
+      '[GLUCOSE-UPLOAD] wear=${currentWear.wearId} sensor=${binding.sensorId} '
+      'input=${samples.length} pending=${pending.length} lastSeq=$lastSeq',
+    );
+    final enqueueChunk = GlucoseUploadQueueStore.flushBatchSize;
+    for (var offset = 0; offset < pending.length; offset += enqueueChunk) {
+      final batch = pending.skip(offset).take(enqueueChunk).toList();
+      for (final sample in batch) {
+        final mg = displayMgDl(sample);
+        debugPrint(
+          '[CGM SAMPLE] seq=${sample.seq} '
+          'warmup=${sample.warmup} '
+          'abnormal=${sample.abnormal} '
+          'value=${sample.value} mg=$mg source=${sample.source}',
+        );
+      }
+      final valid = batch
+          .where(
+            (x) =>
+                x.value != null &&
+                !x.abnormal &&
+                // Upload once warm-up + BLE ready even if SDK still flags warmup.
+                (!x.warmup || !isSensorWarming),
+          )
+          .toList();
+      debugPrint(
+        '[GLUCOSE-UPLOAD] batch=${batch.length} valid=${valid.length} '
+        'firstSeq=${batch.first.seq} lastSeq=${batch.last.seq} '
+        'uploadAttempted=${valid.isNotEmpty}',
+      );
+      if (valid.isEmpty) {
+        debugPrint(
+          '[CGM SYNC] No valid readings; uploaded sequence unchanged.',
+        );
+        continue;
+      }
+      try {
+        await _enqueueUploadRows(binding.sensorId, valid);
+        // Never decrease lastSeq (Excel-fill high seq vs real low seq).
+        final highest = valid
+            .map((s) => s.seq & 0xffff)
+            .fold<int>(lastSeq, (a, b) => b > a ? b : a);
+        if (highest > lastSeq) await prefs.setInt(key, highest);
+      } catch (_) {
+        break;
+      }
+    }
+  }
+  Future<void> _enqueueUploadRows(
+    int sensorId,
+    List<GlucoseSample> samples,
+  ) async {
+    // Serialize queue writes — concurrent live ticks were each writing
+    // queued=1 and dropping the other sequences before flush.
+    final previous = _uploadEnqueueChain;
+    final gate = Completer<void>();
+    _uploadEnqueueChain = gate.future;
+    try {
+      if (previous != null) await previous;
+      final existing = await _readUploadQueue();
+      final bySeq = <String, int>{};
+      for (var i = 0; i < existing.length; i++) {
+        final row = existing[i];
+        bySeq['${row['sensorId']}:${row['sequenceNumber']}'] = i;
+      }
+      final receivedAt = DateTime.now().toUtc().toIso8601String();
+      for (final sample in samples) {
+        final mg = displayMgDl(sample);
+        if (mg == null) {
+          if (kDebugMode) {
+            debugPrint(
+              '[GLUCOSE-UPLOAD] skip seq=${sample.seq} value=${sample.value}',
+            );
+          }
+          continue;
+        }
+        final measurementTime = _exactMeasurementTimeUtc(sample);
+        final seq = sample.seq & 0xffff;
+        final seqKey = '$sensorId:$seq';
+        final freshLive = _isFreshLiveSample(sample);
+        final row = <String, dynamic>{
+          'sensorId': sensorId,
+          // Exact same mg/dL Home Live shows (rounded to 0.1).
+          'glucoseValue': mg,
+          'measurementTime': measurementTime,
+          'receivedAt': receivedAt,
+          'source': freshLive ? 'live' : sample.source,
+          if (sample.voltage != null)
+            'batteryVoltageMv': sample.voltage!.round(),
+          if (sample.temperature != null)
+            'deviceTemperatureC': sample.temperature,
+          if (sample.rawCurrent != null) 'we1CurrentNa': sample.rawCurrent,
+          'sequenceNumber': seq,
+        };
+        final existingIndex = bySeq[seqKey];
+        if (existingIndex != null) {
+          existing[existingIndex] = row;
+        } else {
+          bySeq[seqKey] = existing.length;
+          existing.add(row);
+        }
+      }
+      await _writeUploadQueue(existing);
+      if (kDebugMode) {
+        debugPrint('[GLUCOSE-UPLOAD] queued=${existing.length} (file)');
+      }
+      // New data waits up to 5 min; flush then pushes everything pending.
+      _scheduleBulkUpload();
+    } finally {
+      gate.complete();
+    }
+  }
+  Future<void> _flushUploadQueue() async {
+    // Push **all** pending rows now in 25-row batches (no 5‑min gaps between
+    // batches). Failed rows stay on disk and are retried; new samples wait
+    // for the next 5‑min window via [_scheduleBulkUpload].
+    if (_uploadQueueFlushing || !authenticated) return;
+    _uploadQueueFlushing = true;
+    try {
+      var queued = await _readUploadQueue();
+      if (queued.isEmpty) return;
+
+      // Normalize in place — never delete rows that failed / look invalid.
+      var dirty = false;
+      for (final row in queued) {
+        final mg = (row['glucoseValue'] as num?)?.toDouble();
+        final sensorId = row['sensorId'];
+        if (mg != null && mg > 0 && mg < 30) {
+          row['glucoseValue'] =
+              double.parse((mg * 18.0182).toStringAsFixed(1));
+          dirty = true;
+        }
+        if (sensorId is! int) {
+          final parsed = int.tryParse('$sensorId');
+          if (parsed != null) {
+            row['sensorId'] = parsed;
+            dirty = true;
+          }
+        }
+      }
+      if (dirty) await _writeUploadQueue(queued);
+
+      final batchSize = GlucoseUploadQueueStore.flushBatchSize;
+      final maxPasses = GlucoseUploadQueueStore.failRetryPasses;
+
+      for (var pass = 1; pass <= maxPasses; pass++) {
+        queued = await _readUploadQueue();
+        if (queued.isEmpty) break;
+
+        if (kDebugMode) {
+          debugPrint(
+            '[GLUCOSE-UPLOAD] flush pass=$pass pending=${queued.length} '
+            'batchSize=$batchSize',
+          );
+        }
+
+        final uploadedKeys = <String>{};
+        final bySensor = <int, List<Map<String, dynamic>>>{};
+        for (final row in queued) {
+          final sid = row['sensorId'];
+          final sensorId = sid is int ? sid : int.tryParse('$sid');
+          if (sensorId == null) continue;
+          bySensor.putIfAbsent(sensorId, () => []).add(row);
+        }
+
+        // Drain every sensor completely — no waiting between batches.
+        for (final entry in bySensor.entries) {
+          final rows = entry.value;
+          for (var offset = 0; offset < rows.length; offset += batchSize) {
+            final batch = rows.skip(offset).take(batchSize).toList();
+            try {
+              await api.uploadGlucose(entry.key, batch);
+              for (final row in batch) {
+                uploadedKeys.add(GlucoseUploadQueueStore.rowKey(row));
+              }
+            } catch (e) {
+              if (kDebugMode) {
+                debugPrint(
+                  '[GLUCOSE-UPLOAD] batch fail sensor=${entry.key} '
+                  'size=${batch.length}: $e — one-by-one',
+                );
+              }
+              for (final row in batch) {
+                try {
+                  await api.uploadGlucose(entry.key, [row]);
+                  uploadedKeys.add(GlucoseUploadQueueStore.rowKey(row));
+                } catch (rowError) {
+                  if (kDebugMode) {
+                    debugPrint(
+                      '[GLUCOSE-UPLOAD] keep failed row '
+                      'time=${row['measurementTime']}: $rowError',
+                    );
+                  }
+                }
+              }
+            }
+            if (uploadedKeys.isNotEmpty) {
+              queued = await _uploadQueueStore.removeUploaded(uploadedKeys);
+              uploadedKeys.clear();
+            }
+          }
+        }
+
+        queued = await _readUploadQueue();
+        if (queued.isEmpty) break;
+        // Brief pause before another full pass over leftovers only.
+        if (pass < maxPasses) {
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+        }
+      }
+
+      queued = await _readUploadQueue();
+      if (queued.isNotEmpty) {
+        // Still failing — retry soon. New data keeps its own 5‑min timer.
+        _scheduleFailedRetry();
+        if (kDebugMode) {
+          debugPrint(
+            '[GLUCOSE-UPLOAD] ${queued.length} failed row(s) kept — '
+            'retry in ${GlucoseUploadQueueStore.failRetryInterval.inSeconds}s',
+          );
+        }
+      } else {
+        _uploadRetryTimer?.cancel();
+        _uploadRetryTimer = null;
+        unawaited(loadAlerts(pageSize: 25));
+      }
+    } catch (e) {
+      _scheduleFailedRetry();
+      if (kDebugMode) {
+        debugPrint('[GLUCOSE-UPLOAD] queue flush failed; readings retained: $e');
+      }
+    } finally {
+      _uploadQueueFlushing = false;
+    }
+  }
+}

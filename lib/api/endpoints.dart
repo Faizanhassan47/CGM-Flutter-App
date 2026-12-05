@@ -222,7 +222,7 @@ abstract final class Endpoints {
   static const glucoseHistory = ApiEndpoint(
     method: 'GET',
     path: 'api/Glucose/history',
-    purpose: 'Paginated history (pageSize max 100)',
+    purpose: 'Paginated history (pageSize 50, load more)',
   );
   static const glucoseSummary = ApiEndpoint(
     method: 'GET',

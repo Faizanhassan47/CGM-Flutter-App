@@ -41,9 +41,14 @@ class UiPerf {
     return out;
   }
 
+  /// Default chart point budget for the current device class.
+  static int chartMaxPoints(BuildContext context) {
+    return isLowEndLayout(context) ? 48 : 96;
+  }
+
   /// Smaller off-screen list cache = less RAM / less work while scrolling.
   static double listCacheExtent(BuildContext context) {
-    return isLowEndLayout(context) ? 80 : 160;
+    return isLowEndLayout(context) ? 48 : 160;
   }
 
   /// Skip decorative motion on low-end or when OS asks for reduced motion.

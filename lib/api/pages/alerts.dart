@@ -1,7 +1,7 @@
 import '../api_endpoint.dart';
 import '../endpoints.dart';
 
-/// APIs used by Alerts (`lib/screens/alerts/alerts_screen.dart`).
+/// APIs used by Alerts (`lib/features/alerts/presentation/alerts_screen.dart`).
 abstract final class AlertsApis {
   AlertsApis._();
 

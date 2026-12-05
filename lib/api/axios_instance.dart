@@ -204,6 +204,20 @@ class AxiosInstance {
     }
   }
 
+  static Map<String, String> _headers({
+    bool auth = true,
+    Map<String, String>? headers,
+  }) {
+    if (!auth) {
+      return {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        ...?headers,
+      };
+    }
+    return {...defaultHeaders, ...?headers};
+  }
+
   static Future<http.Response> _withAutoRefresh(
     Future<http.Response> Function() send, {
     bool retry = true,
@@ -225,13 +239,14 @@ class AxiosInstance {
     Map<String, dynamic>? query,
     Map<String, String>? headers,
     bool autoRefresh = true,
+    bool auth = true,
   }) {
     return _withAutoRefresh(
       () => _client.get(
         resolve(path, query),
-        headers: {...defaultHeaders, ...?headers},
+        headers: _headers(auth: auth, headers: headers),
       ),
-      retry: autoRefresh,
+      retry: autoRefresh && auth,
     );
   }
 
@@ -241,14 +256,15 @@ class AxiosInstance {
     Map<String, dynamic>? query,
     Map<String, String>? headers,
     bool autoRefresh = true,
+    bool auth = true,
   }) {
     return _withAutoRefresh(
       () => _client.post(
         resolve(path, query),
-        headers: {...defaultHeaders, ...?headers},
+        headers: _headers(auth: auth, headers: headers),
         body: body == null ? null : jsonEncode(body),
       ),
-      retry: autoRefresh,
+      retry: autoRefresh && auth,
     );
   }
 
@@ -258,14 +274,15 @@ class AxiosInstance {
     Map<String, dynamic>? query,
     Map<String, String>? headers,
     bool autoRefresh = true,
+    bool auth = true,
   }) {
     return _withAutoRefresh(
       () => _client.put(
         resolve(path, query),
-        headers: {...defaultHeaders, ...?headers},
+        headers: _headers(auth: auth, headers: headers),
         body: body == null ? null : jsonEncode(body),
       ),
-      retry: autoRefresh,
+      retry: autoRefresh && auth,
     );
   }
 
@@ -274,13 +291,14 @@ class AxiosInstance {
     Map<String, dynamic>? query,
     Map<String, String>? headers,
     bool autoRefresh = true,
+    bool auth = true,
   }) {
     return _withAutoRefresh(
       () => _client.delete(
         resolve(path, query),
-        headers: {...defaultHeaders, ...?headers},
+        headers: _headers(auth: auth, headers: headers),
       ),
-      retry: autoRefresh,
+      retry: autoRefresh && auth,
     );
   }
 
