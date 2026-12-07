@@ -6,30 +6,36 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Local file queue for glucose readings waiting to sync to the server.
+import '../system/circle_local_media_store.dart';
+
+/// Local **file** queue for glucose readings waiting to sync to the server.
+///
+/// Stored under WhatsApp-style Circle media data folder (not SharedPreferences):
+/// `Android/media/com.circle/Circle/Media/Data/glucose_upload_queue.json`
 ///
 /// New readings wait [bulkInterval], then **all** pending rows are pushed in
-/// [flushBatchSize] batches with no delay between batches. Failed rows are
-/// retried soon; only confirmed uploads are removed from the file.
-/// Home / History refresh flushes immediately.
+/// [flushBatchSize] batches. Failed rows are retried; only confirmed uploads
+/// are removed from the file.
 class GlucoseUploadQueueStore {
   GlucoseUploadQueueStore._();
 
   static final GlucoseUploadQueueStore instance = GlucoseUploadQueueStore._();
 
-  static const fileName = 'glucose_upload_queue_v1.json';
+  static const fileName = 'glucose_upload_queue.json';
+  static const legacyDocsFileName = 'glucose_upload_queue_v1.json';
   static const legacySecureKey = 'glucose_upload_queue_v1';
 
-  /// Soft warn threshold only — never delete unuploaded rows to free space.
-  static const maxRows = 300;
+  /// Soft warn only — file storage can hold far more than prefs; never delete
+  /// unuploaded rows just to free space.
+  static const maxRows = 20000;
 
-  /// Bulk POST chunk size (server-safe; avoid large sync-bulk payloads).
+  /// Bulk POST chunk size (server-safe).
   static const flushBatchSize = 25;
 
   /// New data waits this long, then everything pending is pushed at once.
   static const bulkInterval = Duration(minutes: 5);
 
-  /// After a failed flush, retry leftovers quickly (not another 5 min).
+  /// After a failed flush, retry leftovers quickly.
   static const failRetryInterval = Duration(seconds: 30);
 
   /// Extra passes over remaining failed rows inside one flush.
@@ -50,8 +56,7 @@ class GlucoseUploadQueueStore {
   Future<File> _file() async {
     final cached = _cachedFile;
     if (cached != null) return cached;
-    final dir = await getApplicationDocumentsDirectory();
-    final file = File('${dir.path}/$fileName');
+    final file = await CircleLocalMediaStore.instance.file(fileName);
     if (!await file.exists()) {
       await file.writeAsString('[]', flush: true);
     }
@@ -62,29 +67,45 @@ class GlucoseUploadQueueStore {
   Future<void> _migrateLegacyIfNeeded() {
     return _migrateOnce ??= () async {
       try {
+        final dest = await _file();
+        final destRaw = await dest.readAsString();
+        final destEmpty =
+            destRaw.trim().isEmpty || destRaw.trim() == '[]';
+
+        // 1) Old app-documents queue file.
+        if (destEmpty) {
+          final docs = await getApplicationDocumentsDirectory();
+          final legacyDocs = File('${docs.path}/$legacyDocsFileName');
+          if (await legacyDocs.exists()) {
+            final raw = await legacyDocs.readAsString();
+            if (raw.trim().isNotEmpty && raw.trim() != '[]') {
+              await dest.writeAsString(raw, flush: true);
+              if (kDebugMode) {
+                debugPrint(
+                  '[GLUCOSE-QUEUE] migrated docs → Circle/Media/Data',
+                );
+              }
+            }
+          }
+        }
+
+        // 2) Very old secure/prefs queue.
         final prefs = await SharedPreferences.getInstance();
         final legacyPrefs = prefs.getString(legacySecureKey);
         final legacySecure = await _secure.read(key: legacySecureKey);
         final raw = (legacySecure != null && legacySecure.isNotEmpty)
             ? legacySecure
             : legacyPrefs;
-        if (raw == null || raw.isEmpty || raw == '[]') {
-          await prefs.remove(legacySecureKey);
-          await _secure.delete(key: legacySecureKey);
-          return;
-        }
-        final file = await _file();
-        final existingRaw = await file.readAsString();
-        final existingEmpty =
-            existingRaw.trim().isEmpty || existingRaw.trim() == '[]';
-        if (existingEmpty) {
-          await file.writeAsString(raw, flush: true);
+        if (raw != null && raw.isNotEmpty && raw != '[]') {
+          final current = await dest.readAsString();
+          final empty =
+              current.trim().isEmpty || current.trim() == '[]';
+          if (empty) {
+            await dest.writeAsString(raw, flush: true);
+          }
         }
         await prefs.remove(legacySecureKey);
         await _secure.delete(key: legacySecureKey);
-        if (kDebugMode) {
-          debugPrint('[GLUCOSE-QUEUE] migrated legacy secure/prefs → file');
-        }
       } catch (e) {
         if (kDebugMode) {
           debugPrint('[GLUCOSE-QUEUE] legacy migrate failed: $e');
@@ -115,7 +136,6 @@ class GlucoseUploadQueueStore {
 
   Future<void> write(List<Map<String, dynamic>> rows) async {
     await _migrateLegacyIfNeeded();
-    // Never drop unuploaded rows — only successful DB sync removes them.
     if (rows.length > maxRows && kDebugMode) {
       debugPrint(
         '[GLUCOSE-QUEUE] ${rows.length} pending (soft cap $maxRows) — '

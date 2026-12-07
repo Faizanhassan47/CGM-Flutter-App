@@ -110,13 +110,12 @@ class _HomeSensorSessionSyncState extends State<HomeSensorSessionSync> {
     unawaited(() async {
       try {
         if (staleWhileLinked) {
-          // GATT idle: pull an instant reading first; full reconnect if empty.
-          debugPrint('[HOME] GATT linked but live stale — refresh + reconnect');
+          // GATT still up — only pull a reading. Never reconnect here: that
+          // disconnects a healthy link (pull-to-refresh / Home focus flap).
+          debugPrint('[HOME] GATT linked but live stale — instant pull only');
           await c.refreshLiveGlucose();
-          if (!c.hasFreshLiveGlucose) {
-            await c.reconnectSensor();
-          }
-        } else {
+        } else if (!c.isSdkBleLinked) {
+          debugPrint('[HOME] GATT down — restore sensor link');
           await c.reconnectSensor();
         }
       } catch (e) {

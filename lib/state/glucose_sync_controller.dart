@@ -5,13 +5,43 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     _homeDisplayedSample = null;
     _homeDisplayedAt = null;
   }
+
+  Future<void> _persistHomeLastReading(GlucoseSample sample) async {
+    await HomeLastReadingStore.instance.save(
+      sample,
+      accountId: _warmupAccountId,
+    );
+  }
+
+  Future<void> _clearPersistedHomeLastReading() async {
+    await HomeLastReadingStore.instance.clear(accountId: _warmupAccountId);
+  }
+
+  Future<GlucoseSample?> _loadPersistedHomeLastReading() async {
+    return HomeLastReadingStore.instance.load(accountId: _warmupAccountId);
+  }
+
+  /// Block local/DB ingest only on the cooldown screen. Once Home is shown,
+  /// never drop live BLE samples just because SDK still sets warmup=true.
+  bool _sampleBlockedByCooldown(GlucoseSample sample) {
+    if (!isInSensorCooldownPhase) return false;
+    debugPrint(
+      '[GLUCOSE] cooldown phase — block seq=${sample.seq} '
+      'warmup=${sample.warmup}',
+    );
+    return true;
+  }
+
   bool _maybeUpdateHomeDisplay(GlucoseSample sample, {bool force = false}) {
     if (sample.value == null) return false;
+    // Cooldown / pre-calibration samples must not become Home "last reading".
+    if (_sampleBlockedByCooldown(sample)) return false;
     final now = DateTime.now();
     final current = _homeDisplayedSample;
     if (force || current == null || current.value == null) {
       _homeDisplayedSample = sample;
       _homeDisplayedAt = now;
+      unawaited(_persistHomeLastReading(sample));
       return true;
     }
 
@@ -38,6 +68,7 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
 
     _homeDisplayedSample = sample;
     _homeDisplayedAt = now;
+    unawaited(_persistHomeLastReading(sample));
     return true;
   }
 
@@ -117,20 +148,42 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
   }
   Future<void> restoreLastReadingForHome() async {
     if (_homeDisplayedSample?.value != null) return;
-    GlucoseSample? seed = latest;
-    if (seed?.value == null) {
-      try {
-        seed = await CgmSdk.latest();
-      } catch (_) {}
+    // Cooldown screen: do not paint / re-seed any glucose from local or SDK.
+    if (isInSensorCooldownPhase) return;
+
+    // 1) Account-scoped persisted Home card (works offline / before BLE).
+    GlucoseSample? seed = await _loadPersistedHomeLastReading();
+    if (seed != null && _sampleBlockedByCooldown(seed)) {
+      seed = null;
+      await _clearPersistedHomeLastReading();
     }
-    if (seed?.value == null && history.isNotEmpty) {
-      for (var i = history.length - 1; i >= 0; i--) {
-        if (history[i].value != null) {
-          seed = history[i];
-          break;
+
+    // 2) Local SDK / in-memory — only when THIS account owns a sensor link.
+    final ownsSensor =
+        activeSensor != null || _binding != null || wear != null;
+    if (seed?.value == null && ownsSensor) {
+      seed = latest;
+      if (seed != null && _sampleBlockedByCooldown(seed)) seed = null;
+      if (seed?.value == null) {
+        try {
+          final sdkLatest = await CgmSdk.latest();
+          if (sdkLatest != null && !_sampleBlockedByCooldown(sdkLatest)) {
+            seed = sdkLatest;
+          }
+        } catch (_) {}
+      }
+      if (seed?.value == null && history.isNotEmpty) {
+        for (var i = history.length - 1; i >= 0; i--) {
+          if (history[i].value != null &&
+              !_sampleBlockedByCooldown(history[i])) {
+            seed = history[i];
+            break;
+          }
         }
       }
     }
+
+    // No sensor for this account and no persisted card → leave Home empty.
     if (seed?.value == null) return;
     latest ??= seed;
     // force: true so reopen immediately paints the last known value.
@@ -138,9 +191,25 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       _bumpTelemetry();
     }
   }
+  /// Independent upload worker (lane 3). Never blocks BLE reconnect or packet
+  /// ingest. No-ops when the local queue is empty or the network is down.
   Future<void> flushPendingUploads() async {
     if (!authenticated) return;
-    if (!await _networkReachable()) return;
+    if (_uploadQueueFlushing) return;
+    // Cooldown: never push queued pre-calibration rows to the DB.
+    if (isInSensorCooldownPhase) {
+      debugPrint('[GLUCOSE-UPLOAD] flush skipped — sensor in 2h cooldown');
+      return;
+    }
+    // Cheap empty check before DNS probe — do not hit network with nothing to send.
+    final pending = await _readUploadQueue();
+    if (pending.isEmpty) return;
+    if (!await _networkReachable()) {
+      debugPrint(
+        '[GLUCOSE-UPLOAD] ${pending.length} queued — offline, keep local',
+      );
+      return;
+    }
     await _flushUploadQueue();
   }
   Future<bool> _networkReachable() async {
@@ -156,6 +225,15 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
   }
   Future<void> refreshHistory() async {
     if (!sdkReady) return;
+    // Do not load another account's local SDK history onto this Home.
+    if (activeSensor == null && _binding == null && wear == null) {
+      await runIsolated(
+        'AppController.hydrateRecentGlucose',
+        hydrateRecentGlucoseFromServer,
+      );
+      _bumpTelemetry();
+      return;
+    }
     try {
       history = await CgmSdk.query(
         from: DateTime.now().subtract(const Duration(hours: 24)),
@@ -198,7 +276,6 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
   Future<void> refreshLiveGlucose() async {
     if (!sdkReady || refreshingLive) return;
     refreshingLive = true;
-    _suppressDisconnectNotify = true;
     notifyListeners();
     _bumpTelemetry();
     try {
@@ -252,14 +329,17 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
         }
       }
 
-      // Instant pull failed — fall back to latest SDK sample and force the card.
+      // Instant pull failed — show last stored sample on the card, but do NOT
+      // bump lastLiveAt (that would falsely claim "Connected · live").
       final sample = await CgmSdk.latest();
       if (sample?.value != null) {
         latest = sample;
-        lastLiveAt = DateTime.now();
         _appendHistory([sample!]);
         _promoteNewestToHomeDisplay(force: true);
-        await _upload([sample], fromLive: true, forceImmediate: true);
+        debugPrint(
+          '[Home] showing stored sample seq=${sample.seq} '
+          '(not marking live — no fresh device frame)',
+        );
       } else if (_sdkConnection != CgmConnectionState.connected) {
         error = 'Sensor is not connected. Keep the phone close and try again.';
       } else {
@@ -275,10 +355,6 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       debugPrint('[Home] live reload failed: $e');
     } finally {
       refreshingLive = false;
-      // Keep suppress briefly so late connecting→connected transitions settle.
-      Future<void>.delayed(const Duration(seconds: 2), () {
-        _suppressDisconnectNotify = false;
-      });
       notifyListeners();
       _bumpTelemetry();
     }
@@ -371,6 +447,8 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
   }
   void _appendHistory(Iterable<GlucoseSample> samples) {
     for (final sample in samples) {
+      // Do not keep pre-calibration / cooldown readings in local history.
+      if (_sampleBlockedByCooldown(sample)) continue;
       final start = history.length > 64 ? history.length - 64 : 0;
       var replaced = false;
       for (var i = start; i < history.length; i++) {
@@ -394,8 +472,7 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
   }
   bool _isFreshLiveSample(GlucoseSample sample) {
     if (sample.value == null || sample.abnormal) return false;
-    if (suppressWarmupReadings) return false;
-    if (sample.warmup && isSensorWarming) return false;
+    if (_sampleBlockedByCooldown(sample)) return false;
     final source = sample.source.toLowerCase();
     if (source == 'backfill' || source == 'replay') return false;
     final age = DateTime.now().difference(sample.measuredAt.toLocal()).abs();
@@ -454,22 +531,115 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       await _applyHomeDashboard(dash);
     } catch (e) {
       debugPrint('[HOME] dashboard failed, falling back: $e');
-      await hydrateRecentGlucoseFromServer();
-      try {
-        await refreshSensorSessionFromDb();
-      } catch (_) {}
+      // Offline / network error: never show another account's data.
+      // Only paint local SDK history when THIS account owns the binding.
+      _binding ??=
+          await api.storedBinding(accountId: _warmupAccountId);
+      if (_binding != null || wear != null || activeSensor != null) {
+        debugPrint(
+          '[HOME] offline — using local SDK data for account=$_warmupAccountId',
+        );
+        try {
+          if (sdkReady) {
+            history = await CgmSdk.query(
+              from: DateTime.now().subtract(const Duration(hours: 24)),
+              limit: AppControllerBase._maxUiHistory,
+            );
+            _trimHistory();
+          }
+        } catch (_) {}
+        await restoreLastReadingForHome();
+        try {
+          await refreshSensorSessionFromDb();
+        } catch (_) {}
+      } else {
+        debugPrint(
+          '[HOME] offline — no sensor for this account, keep Home empty',
+        );
+        history = [];
+        latest = null;
+        lastLiveAt = null;
+        _clearHomeDisplayed();
+      }
     }
-    await restoreLastReadingForHome();
+    // Online path: only pull local SDK last-reading when this account owns a sensor.
+    if (activeSensor != null || _binding != null || wear != null) {
+      await restoreLastReadingForHome();
+    }
     _bumpTelemetry();
   }
 
   Future<void> _applyHomeDashboard(HomeDashboard dash) async {
     if (dash.sensorSession != null) {
       await applyEmbeddedSensorSession(dash.sensorSession!);
+      final status =
+          '${dash.sensorSession!['status'] ?? ''}'.toLowerCase();
+      final rem = SensorSessionStore.remaining(dash.sensorSession);
+      await SensorCooldownStore.instance.save(
+        accountId: _warmupAccountId,
+        sensorSession: dash.sensorSession,
+        sensorCooldown: {
+          'inCooldown': status == 'warming_up' && rem > Duration.zero,
+          'status': dash.sensorSession!['status'],
+          'sensorId': dash.sensorSession!['sensorId'],
+          'activatedAt': dash.sensorSession!['activatedAt'],
+          'warmupEndsAt': dash.sensorSession!['warmupEndsAt'],
+          'remainingSeconds': rem.inSeconds,
+        },
+      );
+    } else {
+      // Keep login-persisted cooldown if still within 2h (offline / lag).
+      final local = await SensorCooldownStore.instance.load(
+        accountId: _warmupAccountId,
+      );
+      if (SensorCooldownStore.isInCooldown(local)) {
+        debugPrint(
+          '[HOME] dashboard has no session — keeping local login cooldown',
+        );
+      } else {
+        activeSensorSession = null;
+        await SensorSessionStore.clear();
+        await SensorCooldownStore.instance.clear(accountId: _warmupAccountId);
+        final prefs = await SharedPreferences.getInstance();
+        await _clearWarmupPrefs(prefs, cancelNotification: true);
+        _cachedWarmupEndsAt = null;
+      }
     }
     if (dash.activeSensor != null && dash.activeSensor!.isNotEmpty) {
       activeSensor = dash.activeSensor;
+      final deviceId = dash.activeSensor!['deviceId'];
+      final sensorId = dash.activeSensor!['id'];
+      final devIdInt = int.tryParse('$deviceId');
+      final sensorIdInt = int.tryParse('$sensorId');
+      if (devIdInt != null && sensorIdInt != null) {
+        _binding = BackendBinding(
+          deviceId: devIdInt,
+          sensorId: sensorIdInt,
+        );
+        await api.cacheBinding(
+          deviceId: devIdInt,
+          sensorId: sensorIdInt,
+          accountId: _warmupAccountId,
+        );
+      }
+    } else {
+      activeSensor = null;
+      // No server sensor for this account — drop local binding / SDK wear so
+      // warm-up + BLE restore cannot stick from another login on this phone.
+      if (dash.sensorSession == null) {
+        debugPrint(
+          '[HOME] dashboard has no activeSensor/session — clearing local sensor storage',
+        );
+        await _clearLocalDeviceState();
+        await _clearPersistedHomeLastReading();
+      }
     }
+    // Replace Home glucose with THIS account's server data only (never keep
+    // the previous account's in-memory / SDK last reading).
+    history = [];
+    latest = null;
+    lastLiveAt = null;
+    _clearHomeDisplayed();
     final mapped = <GlucoseSample>[];
     for (final row in dash.historyRows) {
       final sample = sampleFromServerRow(row);
@@ -491,6 +661,12 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
           _maybeUpdateHomeDisplay(sample, force: true);
         }
       }
+    }
+
+    // Server empty / offline uploads pending — keep THIS account's last local
+    // reading on the card (value + time) even if BLE is not connected.
+    if (_homeDisplayedSample?.value == null) {
+      await restoreLastReadingForHome();
     }
   }
   bool _setLatestIfNewer(GlucoseSample? sample, {bool fromLive = false}) {
@@ -579,44 +755,22 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       _connectionHoldTimer ??= Timer(AppControllerBase._connectionHold, () {
         _connectionHoldTimer = null;
         if (_sdkConnection == CgmConnectionState.connected) return;
-        final prevUi = connection;
         connection = _sdkConnection;
         _bumpTelemetry();
-        _maybeNotifySensorDisconnect(prevUi, connection);
       });
       return;
     }
 
     if (connection != value) {
-      final prevUi = connection;
       connection = value;
       _bumpTelemetry();
-      _maybeNotifySensorDisconnect(prevUi, value);
     }
-  }
-  void _maybeNotifySensorDisconnect(
-    CgmConnectionState previousUi,
-    CgmConnectionState next,
-  ) {
-    // Never alarm when nothing was paired, or while still mid-reconnect after reopen.
-    if (!hasPairedSensor || showSensorDisconnectedError) return;
-    final lostLink = next == CgmConnectionState.disconnected;
-    if (!sensorAlerts ||
-        _suppressDisconnectNotify ||
-        previousUi == CgmConnectionState.disconnected ||
-        !lostLink) {
-      return;
-    }
-    unawaited(
-      NotificationService.instance.showLocalAlert(
-        title: 'Sensor disconnected',
-        body: 'Circle lost the CGM connection. Open the app to reconnect.',
-        payload: 'sensor:disconnected',
-      ),
-    );
   }
   void _attachSdkStreams() {
     _connectionSub ??= CgmSdk.connectionState.listen(_applySdkConnection);
+    // Broadcast streams do not replay — seed UI with current SDK state so we
+    // do not stay on Reconnecting after a successful restore the UI missed.
+    _applySdkConnection(CgmSdk.currentConnectionState);
     _statusSub ??= CgmSdk.deviceStatus.listen((value) {
       deviceStatus = value;
       _notifyUiThrottled();
@@ -640,36 +794,50 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     _watchSub ??=
         CgmSdk.watch(
           from: DateTime.now().subtract(const Duration(hours: 24)),
-        ).listen((samples) async {
+        ).listen((samples) {
           if (samples.isEmpty) return;
-          _appendHistory(samples);
+          // Cooldown: ignore BLE history entirely (inaccurate until 2h ends).
+          if (isInSensorCooldownPhase) {
+            if (isAwaitingSensorReady || isSensorWarming) {
+              unawaited(checkWarmupFinished());
+            }
+            return;
+          }
+          final usable =
+              samples.where((s) => !_sampleBlockedByCooldown(s)).toList();
+          if (usable.isEmpty) return;
+          _appendHistory(usable);
           final newest = history.isEmpty ? null : history.last;
           final shown = _setLatestIfNewer(newest, fromLive: false);
           // Background hydrate — only rebuild UI when Home card actually changes.
           if (shown) _notifyUiThrottled();
-          await _upload(samples, fromLive: false);
+          // Never await HTTP on the watch stream — enqueue/flush is fire-and-forget.
+          unawaited(_upload(usable, fromLive: false));
         });
     _glucoseSub ??= CgmSdk.glucose.listen((sample) {
-      final shown = _setLatestIfNewer(sample, fromLive: true);
-      _appendHistory([sample]);
-      // Collect every minute silently; Home card is 5‑min / reload gated.
-      if (shown) _notifyUiThrottled(force: true);
       // After countdown: promote session only once BLE reports ready.
       if (isAwaitingSensorReady || isSensorWarming) {
         unawaited(checkWarmupFinished());
       }
+      // Cooldown screen only — on Home, always paint live BLE.
+      if (_sampleBlockedByCooldown(sample)) return;
+      if (sample.value == null) return;
+      // Lane 1–2: always mark live + paint Home (don't wait on 5‑min cadence).
+      latest = sample;
+      lastLiveAt = DateTime.now();
+      _appendHistory([sample]);
+      final painted = _maybeUpdateHomeDisplay(sample, force: true);
+      if (painted) _notifyUiThrottled(force: true);
       unawaited(_maybeLocalGlucoseAlert(sample));
-      // Live glucose samples arrive on this stream independently of the
-      // historical/watch stream. Upload them immediately so a live reading
-      // cannot remain visible only on the device.
+      // Lane 3: queue locally; bulk sync runs on its own timer / single-flight flush.
       unawaited(_upload([sample], fromLive: true));
     });
     _ensureHomeDisplayTimer();
   }
   Future<void> _maybeLocalGlucoseAlert(GlucoseSample sample) async {
     if (!criticalAlerts) return;
-    // No glucose alerts during warm-up or while waiting for BLE readiness.
-    if (suppressWarmupReadings) return;
+    // No glucose alerts during warm-up / cooldown (pre-calibration).
+    if (_sampleBlockedByCooldown(sample)) return;
     if (sample.value == null || sample.abnormal) return;
     final mgdl = displayMgDl(sample);
     if (mgdl == null) return;
@@ -714,6 +882,8 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     final body =
         '${mgdl.toStringAsFixed(0)} mg/dL is outside your target range.';
     // Local heads-up first — do not wait for FCM / AlertQueue.
+    // Mark so online sync FCM for the same event is suppressed (no double notify).
+    NotificationService.markLocalGlucoseAlert(type);
     unawaited(
       NotificationService.instance.showLocalAlert(
         title: title,
@@ -738,25 +908,21 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     ];
     notifyListeners();
   }
+  /// Resolve sensor binding for upload only. Never calls activate/bind APIs —
+  /// activation belongs to first-time pairing, not the sync worker. Missing
+  /// binding → keep rows local until bind completes elsewhere.
   Future<BackendBinding?> _ensureBinding(WearInfo wear) async {
-    final existing = _binding ?? await api.storedBinding();
+    final existing =
+        _binding ?? await api.storedBinding(accountId: _warmupAccountId);
     if (existing != null) {
       _binding = existing;
       return existing;
     }
-    try {
-      _binding = await api.activateDevice(
-        deviceSerial: wear.transmitterSn ?? wear.deviceId,
-        sensorSerial: wear.sensorSn ?? wear.deviceId,
-        form: wear.form,
-        bluetoothName: wear.bleId,
-        batteryMv: deviceStatus?.batteryMv,
-      );
-      return _binding;
-    } catch (e) {
-      debugPrint('[GLUCOSE-UPLOAD] binding failed: $e');
-      return null;
-    }
+    debugPrint(
+      '[GLUCOSE-UPLOAD] no stored binding for wear=${wear.wearId} — '
+      'keep readings local (sync does not activate devices)',
+    );
+    return null;
   }
   static double? displayMgDl(GlucoseSample sample) {
     final raw = sample.value;
@@ -765,6 +931,8 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     if (mg < 20 || mg > 600) return null;
     return double.parse(mg.toStringAsFixed(1));
   }
+  /// Enqueue glucose for backend sync. Always returns quickly to the caller:
+  /// live path only writes the local file queue; HTTP is [_flushUploadQueue].
   Future<void> _upload(
     List<GlucoseSample> samples, {
     bool fromLive = false,
@@ -773,6 +941,23 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
   }) async {
     if (!authenticated) {
       debugPrint('[GLUCOSE-UPLOAD] skipped: not authenticated');
+      return;
+    }
+    if (samples.isEmpty) return;
+    // Hard stop: cooldown / pre-calibration — nothing enters the local upload
+    // queue or the database for this sensor.
+    if (isInSensorCooldownPhase) {
+      debugPrint(
+        '[GLUCOSE-UPLOAD] skipped: sensor in 2h cooldown — no local/DB insert',
+      );
+      return;
+    }
+    final usable =
+        samples.where((x) => !_sampleBlockedByCooldown(x)).toList();
+    if (usable.isEmpty) {
+      debugPrint(
+        '[GLUCOSE-UPLOAD] skipped: all samples in cooldown window',
+      );
       return;
     }
     final prefs = await SharedPreferences.getInstance();
@@ -792,14 +977,12 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     // immediately via sync-bulk (includes any pending local rows).
     if (fromLive) {
       final wearSamples =
-          samples.where((x) => x.wearId == currentWear.wearId).toList();
+          usable.where((x) => x.wearId == currentWear.wearId).toList();
       final live = wearSamples
           .where(
             (x) =>
                 x.value != null &&
                 !x.abnormal &&
-                !suppressWarmupReadings &&
-                (!x.warmup || !isSensorWarming) &&
                 (forceImmediate || _isFreshLiveSample(x)),
           )
           .toList();
@@ -808,7 +991,7 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
         if (liveSeqs.contains(sample.seq)) continue;
         debugPrint(
           '[GLUCOSE-LIVE] skip seq=${sample.seq} '
-          'warmup=${sample.warmup} backendWarming=$isSensorWarming '
+          'warmup=${sample.warmup} cooldown=$isInSensorCooldownPhase '
           'abnormal=${sample.abnormal} source=${sample.source} '
           'value=${sample.value}',
         );
@@ -832,14 +1015,12 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
         }
       }
       // Non-fresh frames on the glucose stream (Excel fill) still go to the queue.
-      final fill = samples
+      final fill = usable
           .where(
             (x) =>
                 x.wearId == currentWear.wearId &&
                 x.value != null &&
                 !x.abnormal &&
-                !suppressWarmupReadings &&
-                (!x.warmup || !isSensorWarming) &&
                 !_isFreshLiveSample(x) &&
                 !liveSeqs.contains(x.seq),
           )
@@ -854,21 +1035,20 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       return;
     }
 
-    if (suppressWarmupReadings) {
-      debugPrint('[GLUCOSE-UPLOAD] skipped: sensor still warming up / awaiting ready');
-      return;
-    }
-
     final pending =
-        samples
+        usable
             .where(
-              (x) => x.wearId == currentWear.wearId && x.seq > lastSeq,
+              (x) =>
+                  x.wearId == currentWear.wearId &&
+                  x.seq > lastSeq &&
+                  x.value != null &&
+                  !x.abnormal,
             )
             .toList()
           ..sort((a, b) => a.seq.compareTo(b.seq));
     debugPrint(
       '[GLUCOSE-UPLOAD] wear=${currentWear.wearId} sensor=${binding.sensorId} '
-      'input=${samples.length} pending=${pending.length} lastSeq=$lastSeq',
+      'input=${usable.length} pending=${pending.length} lastSeq=$lastSeq',
     );
     final enqueueChunk = GlucoseUploadQueueStore.flushBatchSize;
     for (var offset = 0; offset < pending.length; offset += enqueueChunk) {
@@ -882,30 +1062,21 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
           'value=${sample.value} mg=$mg source=${sample.source}',
         );
       }
-      final valid = batch
-          .where(
-            (x) =>
-                x.value != null &&
-                !x.abnormal &&
-                // Upload once warm-up + BLE ready even if SDK still flags warmup.
-                (!x.warmup || !isSensorWarming),
-          )
-          .toList();
       debugPrint(
-        '[GLUCOSE-UPLOAD] batch=${batch.length} valid=${valid.length} '
+        '[GLUCOSE-UPLOAD] batch=${batch.length} valid=${batch.length} '
         'firstSeq=${batch.first.seq} lastSeq=${batch.last.seq} '
-        'uploadAttempted=${valid.isNotEmpty}',
+        'uploadAttempted=${batch.isNotEmpty}',
       );
-      if (valid.isEmpty) {
+      if (batch.isEmpty) {
         debugPrint(
           '[CGM SYNC] No valid readings; uploaded sequence unchanged.',
         );
         continue;
       }
       try {
-        await _enqueueUploadRows(binding.sensorId, valid);
+        await _enqueueUploadRows(binding.sensorId, batch);
         // Never decrease lastSeq (Excel-fill high seq vs real low seq).
-        final highest = valid
+        final highest = batch
             .map((s) => s.seq & 0xffff)
             .fold<int>(lastSeq, (a, b) => b > a ? b : a);
         if (highest > lastSeq) await prefs.setInt(key, highest);
@@ -983,10 +1154,31 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     // batches). Failed rows stay on disk and are retried; new samples wait
     // for the next 5‑min window via [_scheduleBulkUpload].
     if (_uploadQueueFlushing || !authenticated) return;
+    if (isInSensorCooldownPhase) return;
     _uploadQueueFlushing = true;
     try {
       var queued = await _readUploadQueue();
       if (queued.isEmpty) return;
+
+      // Drop any rows measured during the 2h cooldown window (never insert).
+      final cooldownEnd = sensorCooldownEndsAt;
+      if (cooldownEnd != null && !knownBleSkipsWarmup && !_pastWarmupBySensorAge) {
+        final before = queued.length;
+        queued = queued.where((row) {
+          final raw = row['measurementTime']?.toString();
+          final mt = raw == null ? null : DateTime.tryParse(raw)?.toLocal();
+          if (mt == null) return true;
+          return !mt.isBefore(cooldownEnd);
+        }).toList();
+        if (queued.length != before) {
+          await _writeUploadQueue(queued);
+          debugPrint(
+            '[GLUCOSE-UPLOAD] dropped ${before - queued.length} '
+            'cooldown-window row(s) before flush',
+          );
+        }
+        if (queued.isEmpty) return;
+      }
 
       // Normalize in place — never delete rows that failed / look invalid.
       var dirty = false;

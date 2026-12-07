@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 
@@ -196,11 +196,14 @@ class LinkedDeviceScreen extends StatelessWidget {
                   ),
                 ],
                 const SizedBox(height: 24),
-                PillButton(
-                  text: 'Reconnect sensor',
-                  onPressed: () => unawaited(_reconnect(context)),
-                ),
-                const SizedBox(height: 12),
+                // Only when a sensor was paired — nothing to reconnect otherwise.
+                if (controller.hasPairedSensor) ...[
+                  PillButton(
+                    text: 'Reconnect sensor',
+                    onPressed: () => unawaited(_reconnect(context)),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 OutlinedButton(
                   onPressed: () => unawaited(_advancedRemoval(context)),
                   style: OutlinedButton.styleFrom(
@@ -253,17 +256,16 @@ class LinkedDeviceScreen extends StatelessWidget {
   }
 
   Future<void> _advancedRemoval(BuildContext context) async {
-    // Warning → same screen: acknowledgements + type UNPAIR + email OTP.
-    final code = await SensorUnpairGuard.instance.requestSensorUnpair(
+    // Warning → acknowledgements + type UNPAIR.
+    final confirmed = await SensorUnpairGuard.instance.requestSensorUnpair(
       context,
       controller,
     );
-    if (code == null || code.isEmpty || !context.mounted) return;
+    if (confirmed != true || !context.mounted) return;
 
     try {
       await controller.permanentlyUnpairSensor(
         confirmPhrase: 'UNPAIR',
-        code: code,
         acknowledgeCannotRepair: true,
         acknowledgeLifeLost: true,
         acknowledgeMonitoringStops: true,

@@ -56,6 +56,7 @@ mixin SensorApiMixin on ApiServiceBase {
     required String form,
     required String bluetoothName,
     int? batteryMv,
+    String? accountId,
   }) async {
     final device = await registerDevice(
       deviceName: 'Circle CGM',
@@ -71,15 +72,15 @@ mixin SensorApiMixin on ApiServiceBase {
       throw const ApiException('Server did not return a device ID.');
     }
 
-    final knownBle = device['isKnownDevice'] == true ||
-        '${device['isKnownDevice']}'.toLowerCase() == 'true';
-    final warmupMins = knownBle ? 0 : AppConfig.sensorWarmupMinutes;
+    // New wear always starts warming_up in DB (matches Home countdown).
+    // Reconnect-after-ready uses activateSensorSession(skipWarmup: true) elsewhere.
+    final warmupMins = AppConfig.sensorWarmupMinutes;
 
     final sensor = await startSensor(
       deviceId: deviceId,
       sensorIdentifier: sensorSerial,
       warmupMinutes: warmupMins,
-      skipWarmup: knownBle,
+      skipWarmup: false,
     );
 
     final sensorId = ApiService._int(sensor['id']);
@@ -93,7 +94,7 @@ mixin SensorApiMixin on ApiServiceBase {
       try {
         session = await activateSensorSession(
           sensorId: sensorSerial,
-          skipWarmup: knownBle,
+          skipWarmup: false,
         );
       } catch (_) {
         session = null;
@@ -103,8 +104,11 @@ mixin SensorApiMixin on ApiServiceBase {
       sensor['session'] = Map<String, dynamic>.from(session);
     }
 
-    await ApiService._storage.write(key: 'backend_device_id', value: '$deviceId');
-    await ApiService._storage.write(key: 'backend_sensor_id', value: '$sensorId');
+    await cacheBinding(
+      deviceId: deviceId,
+      sensorId: sensorId,
+      accountId: accountId,
+    );
     return BackendBinding(
       deviceId: deviceId,
       sensorId: sensorId,
@@ -112,25 +116,50 @@ mixin SensorApiMixin on ApiServiceBase {
     );
   }
 
+  static const _bindingAccountKey = 'backend_binding_account';
+
   /// Reads stored backend device and sensor binding.
-  Future<BackendBinding?> storedBinding() async {
+  ///
+  /// When [accountId] is set, returns null unless the binding was cached for
+  /// that same account — prevents Account B inheriting Account A's sensor.
+  Future<BackendBinding?> storedBinding({String? accountId}) async {
+    final account = (accountId ?? '').trim().toLowerCase();
+    final storedAccount =
+        (await ApiService._storage.read(key: _bindingAccountKey) ?? '')
+            .trim()
+            .toLowerCase();
+    // Only reject when both sides are known and disagree.
+    // Legacy bindings (no account key) stay usable for the signed-in user and
+    // get claimed below — otherwise offline reopen lost last reading.
+    if (account.isNotEmpty &&
+        storedAccount.isNotEmpty &&
+        storedAccount != account) {
+      return null;
+    }
     final deviceId = int.tryParse(
       await ApiService._storage.read(key: 'backend_device_id') ?? '',
     );
     final sensorId = int.tryParse(
       await ApiService._storage.read(key: 'backend_sensor_id') ?? '',
     );
-    return deviceId == null || sensorId == null
-        ? null
-        : BackendBinding(deviceId: deviceId, sensorId: sensorId);
+    if (deviceId == null || sensorId == null) return null;
+    if (account.isNotEmpty && storedAccount.isEmpty) {
+      await ApiService._storage.write(key: _bindingAccountKey, value: account);
+    }
+    return BackendBinding(deviceId: deviceId, sensorId: sensorId);
   }
 
   Future<void> cacheBinding({
     required int deviceId,
     required int sensorId,
+    String? accountId,
   }) async {
     await ApiService._storage.write(key: 'backend_device_id', value: '$deviceId');
     await ApiService._storage.write(key: 'backend_sensor_id', value: '$sensorId');
+    final account = (accountId ?? '').trim().toLowerCase();
+    if (account.isNotEmpty) {
+      await ApiService._storage.write(key: _bindingAccountKey, value: account);
+    }
   }
 
   /// Deactivates and deletes the active device and sensor session.
@@ -143,13 +172,13 @@ mixin SensorApiMixin on ApiServiceBase {
     try {
       await delete(ApiRoutes.deviceById(binding.deviceId));
     } catch (_) {}
-    await ApiService._storage.delete(key: 'backend_device_id');
-    await ApiService._storage.delete(key: 'backend_sensor_id');
+    await clearBackendBinding();
   }
 
   Future<void> clearBackendBinding() async {
     await ApiService._storage.delete(key: 'backend_device_id');
     await ApiService._storage.delete(key: 'backend_sensor_id');
+    await ApiService._storage.delete(key: _bindingAccountKey);
   }
 
   // ===========================================================================
@@ -182,13 +211,16 @@ mixin SensorApiMixin on ApiServiceBase {
   /// Returns `null` on 404 (no active sensor). Rethrows other [ApiException]s
   /// so callers do not treat a network blip as "no sensor".
   Future<Map<String, dynamic>?> getActiveSensor() async {
-    try {
-      final res = await get(ApiRoutes.sensorsActive);
-      return res is Map<String, dynamic> ? res : null;
-    } on ApiException catch (e) {
-      if (e.statusCode == 404) return null;
-      rethrow;
-    }
+    // Disabled on Flutter: do not hit GET api/Sensors/active.
+    // Keep last known local activeSensor / binding / dashboard payload.
+    return null;
+    // try {
+    //   final res = await get(ApiRoutes.sensorsActive);
+    //   return res is Map<String, dynamic> ? res : null;
+    // } on ApiException catch (e) {
+    //   if (e.statusCode == 404) return null;
+    //   rethrow;
+    // }
   }
 
   /// Stop sensor session.
@@ -235,13 +267,16 @@ mixin SensorApiMixin on ApiServiceBase {
   /// Rethrows [ApiException] on network / other errors so callers can keep
   /// a local cache only as an offline fallback — never treat 404 as "use cache".
   Future<Map<String, dynamic>?> getSensorSession() async {
-    try {
-      final res = await get(ApiRoutes.sensorSession);
-      return res is Map<String, dynamic> ? res : null;
-    } on ApiException catch (e) {
-      if (e.statusCode == 404) return null;
-      rethrow;
-    }
+    // Disabled on Flutter: do not hit GET api/sensor/session.
+    // Session comes from local SensorSessionStore / embedded dashboard payload.
+    return null;
+    // try {
+    //   final res = await get(ApiRoutes.sensorSession);
+    //   return res is Map<String, dynamic> ? res : null;
+    // } on ApiException catch (e) {
+    //   if (e.statusCode == 404) return null;
+    //   rethrow;
+    // }
   }
 
   /// Mark warm-up complete after [warmupEndsAt] **and** BLE readiness.
@@ -256,16 +291,10 @@ mixin SensorApiMixin on ApiServiceBase {
     return ApiService._map(res);
   }
 
-  /// Email a 6-digit OTP before permanent unpair (password-reset style).
-  Future<Map<String, dynamic>> requestSensorUnpairOtp() async {
-    final res = await post(ApiRoutes.sensorUnpairOtp, const {});
-    return ApiService._map(res);
-  }
-
-  /// Permanent early removal after multi-step client confirmation + email OTP.
+  /// Permanent early removal after multi-step client confirmation.
   Future<Map<String, dynamic>> permanentlyUnpairSensor({
     required String confirmPhrase,
-    required String code,
+    String code = '',
     required bool acknowledgeCannotRepair,
     required bool acknowledgeLifeLost,
     required bool acknowledgeMonitoringStops,
@@ -274,7 +303,7 @@ mixin SensorApiMixin on ApiServiceBase {
   }) async {
     final res = await post(ApiRoutes.sensorUnpair, {
       'confirmPhrase': confirmPhrase,
-      'code': code,
+      if (code.isNotEmpty) 'code': code,
       'acknowledgeCannotRepair': acknowledgeCannotRepair,
       'acknowledgeLifeLost': acknowledgeLifeLost,
       'acknowledgeMonitoringStops': acknowledgeMonitoringStops,

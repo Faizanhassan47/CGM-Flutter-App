@@ -6,16 +6,15 @@ import '../theme/app_theme.dart';
 const String bluetoothInterruptedRouteName = 'bluetooth_interrupted_dialog';
 
 /// Foreground warning when phone Bluetooth is off during CGM monitoring.
+/// Stays until the OS adapter is ON (Connection Guard dismisses it).
 class BluetoothInterruptedDialog extends StatefulWidget {
   const BluetoothInterruptedDialog({
     super.key,
     required this.onEnableBluetooth,
-    required this.onContinueWithoutMonitoring,
   });
 
   /// Platform Bluetooth enable (Android turnOn / iOS best-effort).
   final Future<bool> Function() onEnableBluetooth;
-  final VoidCallback onContinueWithoutMonitoring;
 
   @override
   State<BluetoothInterruptedDialog> createState() =>
@@ -148,24 +147,6 @@ class _BluetoothInterruptedDialogState
                       AppTheme.primaryPurple.withValues(alpha: 0.55),
                   shape: RoundedRectangleBorder(borderRadius: AppRadii.r28),
                   elevation: 0,
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            SizedBox(
-              width: double.infinity,
-              height: 44,
-              child: TextButton(
-                onPressed: _enabling
-                    ? null
-                    : widget.onContinueWithoutMonitoring,
-                child: const Text(
-                  'Continue without monitoring',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                    color: AppTheme.textMuted,
-                  ),
                 ),
               ),
             ),

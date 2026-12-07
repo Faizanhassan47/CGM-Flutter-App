@@ -32,13 +32,9 @@ class HomeTelemetrySection extends StatelessWidget {
         valueListenable: controller.telemetryRevision,
         builder: (context, _, __) {
           final link = controller.bleConnectionStatus;
-          // GATT Connected alone is not "live" — need a recent glucose packet.
-          final isBleLive =
-              link.isLive && controller.hasFreshLiveGlucose;
-          final hasPaired = controller.hasPairedSensor;
-          final showDisconnectError = controller.showSensorDisconnectedError;
-          // Soft-connected: live BLE or paired + reconnecting (keep last reading).
-          final isConnected = link.isSoftLink || controller.isLiveGlucoseStale;
+          // Chart still uses link; Home reading card no longer shows BLE chip.
+          final isBleLive = link.isSoftLink;
+          final isConnected = link.isSoftLink;
 
           final sample = GlucoseStatistics.latestUsable(
             displayed: controller.homeDisplayedLatest,
@@ -52,7 +48,9 @@ class HomeTelemetrySection extends StatelessWidget {
           final highT = controller.targetHigh;
           final isUrgentLow = mg != null && mg < 55;
           final inTarget = mg != null && mg >= lowT && mg <= highT;
-          final showReading = mg != null && hasPaired;
+          // Always show last local/server reading + time even when BLE is down
+          // or pairing signals briefly missing after offline reopen.
+          final showReading = mg != null;
 
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -61,11 +59,9 @@ class HomeTelemetrySection extends StatelessWidget {
               HomeReadingCard(
                 controller: controller,
                 mg: showReading ? mg : null,
-                isBleLive: isBleLive,
-                showDisconnectError: showDisconnectError,
                 inTarget: inTarget,
                 isUrgentLow: isUrgentLow,
-                isHigh: showReading && mg > highT,
+                isHigh: showReading && mg! > highT,
                 scannedAt: showReading
                     ? (controller.lastReadingDisplayAt ??
                         sample?.measuredAt.toLocal())

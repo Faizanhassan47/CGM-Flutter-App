@@ -164,12 +164,12 @@ class SensorUnpairGuard {
     }
   }
 
-  /// Opens protection dialogs. Returns the email OTP when the user confirms
-  /// on the UNPAIR screen (OTP is entered on that same dialog).
+  /// Opens protection dialogs. Returns true when the user confirms on the
+  /// UNPAIR screen (acknowledgements + typed phrase).
   ///
   /// Temporary disconnect / BT off never auto-unpair — this entry is only for
   /// intentional Advanced sensor removal (malfunction / replacement).
-  Future<String?> requestSensorUnpair(
+  Future<bool?> requestSensorUnpair(
     BuildContext context,
     AppController controller,
   ) async {
@@ -203,7 +203,6 @@ class SensorUnpairGuard {
       context,
       sensorId: sensorId,
       life: life,
-      onSendOtp: () => controller.api.requestSensorUnpairOtp(),
     );
   }
 

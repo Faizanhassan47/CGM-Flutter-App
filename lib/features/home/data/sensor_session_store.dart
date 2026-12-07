@@ -41,10 +41,11 @@ class SensorSessionStore {
     try {
       final prefs = await SharedPreferences.getInstance();
       final account = (accountId ?? '').trim().toLowerCase();
-      final storedAccount = prefs.getString(_accountKey) ?? '';
-      if (account.isNotEmpty &&
-          storedAccount.isNotEmpty &&
-          storedAccount != account) {
+      final storedAccount =
+          (prefs.getString(_accountKey) ?? '').trim().toLowerCase();
+      // Require account match — do not hand a legacy unscoped session to
+      // another login (that caused the warm-up timer on no-sensor accounts).
+      if (account.isNotEmpty && storedAccount != account) {
         return null;
       }
       final raw = prefs.getString(_sessionKey);

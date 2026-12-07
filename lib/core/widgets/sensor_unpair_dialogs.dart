@@ -184,21 +184,19 @@ Future<bool?> showSensorUnpairWarningDialog(
   );
 }
 
-/// Second confirmation — checkboxes + type UNPAIR + email OTP (one screen).
-/// Returns the 6-digit email code, or null if cancelled.
-Future<String?> showSensorUnpairFinalConfirmDialog(
+/// Second confirmation — checkboxes + type UNPAIR.
+/// Returns true if confirmed, null/false if cancelled.
+Future<bool?> showSensorUnpairFinalConfirmDialog(
   BuildContext context, {
   required String sensorId,
   required SensorLifeRemaining? life,
-  required Future<Map<String, dynamic>> Function() onSendOtp,
 }) {
-  return showDialog<String>(
+  return showDialog<bool>(
     context: context,
     barrierDismissible: false,
     builder: (ctx) => _FinalUnpairConfirm(
       sensorId: sensorId,
       life: life,
-      onSendOtp: onSendOtp,
     ),
   );
 }
@@ -207,12 +205,10 @@ class _FinalUnpairConfirm extends StatefulWidget {
   const _FinalUnpairConfirm({
     required this.sensorId,
     required this.life,
-    required this.onSendOtp,
   });
 
   final String sensorId;
   final SensorLifeRemaining? life;
-  final Future<Map<String, dynamic>> Function() onSendOtp;
 
   @override
   State<_FinalUnpairConfirm> createState() => _FinalUnpairConfirmState();
@@ -224,58 +220,23 @@ class _FinalUnpairConfirmState extends State<_FinalUnpairConfirm> {
   bool _ackMonitor = false;
   bool _ackReplace = false;
   final _phrase = TextEditingController();
-  final _code = TextEditingController();
-  bool _sendingOtp = true;
-  String? _emailHint;
-  String? _otpError;
 
   bool get _ready =>
       _ackRepair &&
       _ackLife &&
       _ackMonitor &&
       _ackReplace &&
-      _phrase.text.trim().toUpperCase() == 'UNPAIR' &&
-      RegExp(r'^\d{6}$').hasMatch(_code.text.trim()) &&
-      !_sendingOtp;
-
-  @override
-  void initState() {
-    super.initState();
-    _sendOtp();
-  }
-
-  Future<void> _sendOtp() async {
-    setState(() {
-      _sendingOtp = true;
-      _otpError = null;
-    });
-    try {
-      final res = await widget.onSendOtp();
-      if (!mounted) return;
-      setState(() {
-        _emailHint = res['emailHint']?.toString();
-        _sendingOtp = false;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _otpError = '$e';
-        _sendingOtp = false;
-      });
-    }
-  }
+      _phrase.text.trim().toUpperCase() == 'UNPAIR';
 
   @override
   void dispose() {
     _phrase.dispose();
-    _code.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final lifeLabel = widget.life?.formatted ?? 'remaining lifespan';
-    final hint = _emailHint?.trim();
     return AlertDialog(
       shape: RoundedRectangleBorder(borderRadius: AppRadii.r20),
       title: const Text(
@@ -337,62 +298,6 @@ class _FinalUnpairConfirmState extends State<_FinalUnpairConfirm> {
                 border: OutlineInputBorder(borderRadius: AppRadii.r12),
               ),
             ),
-            const SizedBox(height: 14),
-            const Text(
-              'Email verification code',
-              style: TextStyle(
-                fontWeight: FontWeight.w700,
-                fontSize: 13,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              _sendingOtp
-                  ? 'Sending a 6-digit code to your email…'
-                  : hint != null && hint.isNotEmpty
-                      ? 'Enter the 6-digit code sent to $hint.'
-                      : 'Enter the 6-digit code from your email.',
-              style: const TextStyle(
-                fontSize: 12.5,
-                height: 1.35,
-                color: AppTheme.textMuted,
-              ),
-            ),
-            if (_otpError != null) ...[
-              const SizedBox(height: 6),
-              Text(
-                _otpError!,
-                style: const TextStyle(
-                  fontSize: 12,
-                  color: AppColors.danger,
-                ),
-              ),
-              TextButton(
-                onPressed: _sendingOtp ? null : _sendOtp,
-                child: const Text('Resend code'),
-              ),
-            ],
-            const SizedBox(height: 8),
-            TextField(
-              controller: _code,
-              keyboardType: TextInputType.number,
-              maxLength: 6,
-              enabled: !_sendingOtp,
-              onChanged: (_) => setState(() {}),
-              decoration: InputDecoration(
-                counterText: '',
-                hintText: '6-digit code',
-                border: OutlineInputBorder(borderRadius: AppRadii.r12),
-              ),
-            ),
-            if (!_sendingOtp && _otpError == null)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton(
-                  onPressed: _sendOtp,
-                  child: const Text('Resend code'),
-                ),
-              ),
           ],
         ),
       ),
@@ -402,9 +307,7 @@ class _FinalUnpairConfirmState extends State<_FinalUnpairConfirm> {
           child: const Text('Cancel removal'),
         ),
         ElevatedButton(
-          onPressed: _ready
-              ? () => Navigator.pop(context, _code.text.trim())
-              : null,
+          onPressed: _ready ? () => Navigator.pop(context, true) : null,
           style: ElevatedButton.styleFrom(
             backgroundColor: AppColors.danger,
             foregroundColor: Colors.white,

@@ -1,11 +1,10 @@
-﻿import 'dart:async';
+import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../../core/utils/ble_connection_status.dart';
 import '../../../core/utils/ui_perf.dart';
 import '../../../state/app_controller.dart';
 import '../../../core/widgets/app_animations.dart';
@@ -78,9 +77,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Widget _buildBody(BuildContext context, {required bool liveTelemetry}) {
     final controller = widget.controller;
-    final link = controller.bleConnectionStatus;
-    final hasSoftLink = link.isSoftLink;
-    final statusText = link.label;
+    final hasSoftLink = controller.bleConnectionStatus.isSoftLink;
 
     // Dynamic Sensor & Device info
     final deviceModel =
@@ -201,27 +198,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                               color: AppTheme.textMuted,
                             ),
                           ),
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              Icon(
-                                link.kind == BleLinkUiKind.disconnected
-                                    ? Icons.sensors_off_rounded
-                                    : Icons.sensors_rounded,
-                                size: 14,
-                                color: link.color,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                statusText,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: link.color,
-                                ),
-                              ),
-                            ],
-                          ),
                         ],
                       ),
                     ),
@@ -234,112 +210,112 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
               ),
             ),
-            const SizedBox(height: 16),
-
-            // 2. CGM Hardware Sensor Card
-            GestureDetector(
-              onTap: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => LinkedDeviceScreen(controller: controller),
-                  ),
-                );
-              },
-              child: Container(
-                padding: AppInsets.all18,
-                decoration: BoxDecoration(
-                  color: AppColors.surface,
-                  borderRadius: AppRadii.r22,
-                  border: Border.all(color: AppPalette.hexFFEFEBF6, width: 1.2),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 48,
-                      height: 48,
-                      decoration: BoxDecoration(
-                        color: AppColors.transparent,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: AppTheme.primaryPurple,
-                          width: 2,
-                        ),
-                      ),
-                      child: Center(
-                        child: Container(
-                          width: 22,
-                          height: 22,
-                          decoration: const BoxDecoration(
-                            color: AppTheme.primaryPurple,
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                      ),
+            // 2. CGM Hardware — only when a sensor is paired/connected.
+            if (controller.hasPairedSensor) ...[
+              const SizedBox(height: 16),
+              GestureDetector(
+                onTap: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) =>
+                          LinkedDeviceScreen(controller: controller),
                     ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'CGM Hardware Sensor',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: AppTheme.textMuted,
+                  );
+                },
+                child: Container(
+                  padding: AppInsets.all18,
+                  decoration: BoxDecoration(
+                    color: AppColors.surface,
+                    borderRadius: AppRadii.r22,
+                    border:
+                        Border.all(color: AppPalette.hexFFEFEBF6, width: 1.2),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: AppColors.transparent,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: AppTheme.primaryPurple,
+                            width: 2,
+                          ),
+                        ),
+                        child: Center(
+                          child: Container(
+                            width: 22,
+                            height: 22,
+                            decoration: const BoxDecoration(
+                              color: AppTheme.primaryPurple,
+                              shape: BoxShape.circle,
                             ),
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            deviceName,
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w800,
-                              color: AppTheme.darkPurple,
-                            ),
-                          ),
-                          if (hasSoftLink) ...[
-                            const SizedBox(height: 2),
-                            Text(
-                              '$remainingDays days left',
-                              style: const TextStyle(
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'CGM Hardware Sensor',
+                              style: TextStyle(
                                 fontSize: 12,
                                 color: AppTheme.textMuted,
                               ),
                             ),
+                            const SizedBox(height: 2),
+                            Text(
+                              deviceName,
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w800,
+                                color: AppTheme.darkPurple,
+                              ),
+                            ),
+                            if (hasSoftLink) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                '$remainingDays days left',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppTheme.textMuted,
+                                ),
+                              ),
+                            ],
                           ],
-                        ],
+                        ),
                       ),
-                    ),
-                    Text(
-                      statusText,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: link.color,
+                      const Icon(
+                        Icons.chevron_right,
+                        color: AppTheme.darkPurple,
+                        size: 24,
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-            if (hasSoftLink) ...[
-              const SizedBox(height: 16),
-              // Live BLE fields only — avoid rebuilding the whole profile on ticks.
-              if (liveTelemetry)
-                ValueListenableBuilder<int>(
-                  valueListenable: controller.telemetryRevision,
-                  builder: (context, _, __) => _sensorTelemetryCard(
+              if (hasSoftLink) ...[
+                const SizedBox(height: 16),
+                // Live BLE fields only — avoid rebuilding the whole profile on ticks.
+                if (liveTelemetry)
+                  ValueListenableBuilder<int>(
+                    valueListenable: controller.telemetryRevision,
+                    builder: (context, _, __) => _sensorTelemetryCard(
+                      deviceModel: deviceModel,
+                      firmware: firmware,
+                      serialNumber: serialNumber,
+                    ),
+                  )
+                else
+                  _sensorTelemetryCard(
                     deviceModel: deviceModel,
                     firmware: firmware,
                     serialNumber: serialNumber,
                   ),
-                )
-              else
-                _sensorTelemetryCard(
-                  deviceModel: deviceModel,
-                  firmware: firmware,
-                  serialNumber: serialNumber,
-                ),
+              ],
             ],
             const SizedBox(height: 20),
 

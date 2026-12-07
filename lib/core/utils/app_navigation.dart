@@ -36,10 +36,10 @@ class AppNavigation {
   }
 
   /// Show the global Bluetooth-off dialog. No-ops if navigator missing or
-  /// the dialog is already visible. Returns when the dialog is dismissed.
+  /// the dialog is already visible. Returns when the dialog is dismissed
+  /// (only after Bluetooth is turned back on).
   static Future<void> showBluetoothInterruptedDialog({
     required Future<bool> Function() onEnableBluetooth,
-    required VoidCallback onContinueWithoutMonitoring,
   }) async {
     if (_bluetoothDialogVisible) return;
     final ctx = overlayContext;
@@ -52,14 +52,8 @@ class AppNavigation {
         barrierDismissible: false,
         useRootNavigator: true,
         routeSettings: const RouteSettings(name: bluetoothInterruptedRouteName),
-        builder: (dialogContext) => BluetoothInterruptedDialog(
+        builder: (_) => BluetoothInterruptedDialog(
           onEnableBluetooth: onEnableBluetooth,
-          onContinueWithoutMonitoring: () {
-            onContinueWithoutMonitoring();
-            if (dialogContext.mounted) {
-              Navigator.of(dialogContext, rootNavigator: true).pop();
-            }
-          },
         ),
       );
     } catch (e, stack) {

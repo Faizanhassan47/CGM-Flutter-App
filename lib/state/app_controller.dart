@@ -22,6 +22,9 @@ import '../features/home/data/sensor_session_store.dart';
 import '../services/bluetooth_connection_guard.dart';
 import '../services/glucose_upload_queue_store.dart';
 import '../services/me_store.dart';
+import '../services/system/glucose_thresholds_store.dart';
+import '../services/system/home_last_reading_store.dart';
+import '../services/system/sensor_cooldown_store.dart';
 import '../services/wellness_offline_store.dart';
 import '../services/wellness_reminder_log.dart';
 
@@ -126,19 +129,17 @@ abstract class AppControllerBase extends ChangeNotifier {
     return DateTime.now().difference(at) <= _liveFreshWindow;
   }
 
-  /// GATT up but no fresh live glucose — Home must not say "Connected · live".
-  /// Uses [lastLiveAt], or the Home card age when no live packet landed yet.
+  /// GATT up but live stream went quiet for >[_liveFreshWindow].
+  /// Do **not** use Home card / DB seed age — that falsely marks reopen as
+  /// stale and triggers reconnect (pull-to-refresh then flaps the sensor).
   bool get isLiveGlucoseStale {
     if (!hasPairedSensor || !isSdkBleLinked || hasFreshLiveGlucose) {
       return false;
     }
     final liveAt = lastLiveAt;
-    if (liveAt != null) {
-      return DateTime.now().difference(liveAt) > _liveFreshWindow;
-    }
-    final shown = homeDisplayedLatest?.measuredAt;
-    if (shown == null) return false;
-    return DateTime.now().difference(shown.toLocal()).abs() > _liveFreshWindow;
+    // Linked, waiting for first 0xB0 after restore — keep GATT, don't recover.
+    if (liveAt == null) return false;
+    return DateTime.now().difference(liveAt) > _liveFreshWindow;
   }
 
   /// Soft link: live BLE or mid-reconnect after background/reopen.
@@ -225,9 +226,19 @@ abstract class AppControllerBase extends ChangeNotifier {
       activeDevice == null;
 
   /// New first-wear sensor still in warm-up — root shows [SensorWarmupScreen]
-  /// instead of Home. Known/old BLE (`knownBleSkipsWarmup`) and aged sensors
-  /// skip this gate (devices.service + sensor-sessions.service).
+  /// instead of Home. Driven by login `sensorCooldown` / local Circle Media file
+  /// when offline. Known/old BLE skips this gate.
   bool get needsSensorWarmup {
+    final status = '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
+    final sessionWarming = status == 'warming_up' &&
+        SensorSessionStore.remaining(activeSensorSession) > Duration.zero;
+    // Login / offline cooldown must win over device-setup gate.
+    if (sessionWarming) {
+      if (knownBleSkipsWarmup || pastWarmupBySensorAge || _sessionAlreadyActive) {
+        return false;
+      }
+      return true;
+    }
     if (needsDeviceSetup) return false;
     if (!hasPairedSensor &&
         activeSensorSession == null &&
@@ -238,8 +249,7 @@ abstract class AppControllerBase extends ChangeNotifier {
     if (knownBleSkipsWarmup) return false;
     if (pastWarmupBySensorAge) return false;
     if (_sessionAlreadyActive) return false;
-    final status = '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
-    if (status == 'warming_up') return true;
+    if (activeSensorSession == null && activeSensor == null) return false;
     return isSensorWarming || isAwaitingSensorReady;
   }
 
@@ -466,8 +476,18 @@ abstract class AppControllerBase extends ChangeNotifier {
     return latest?.warmup == true;
   }
 
+  /// Absolute end of the 2h calibration cooldown (session file / prefs).
+  DateTime? get sensorCooldownEndsAt =>
+      SensorSessionStore.warmupEndsAt(activeSensorSession)?.toLocal() ??
+      _cachedWarmupEndsAt;
+
+  /// True only while the app shows the 2h cooldown UI ([needsSensorWarmup]).
+  /// If the user is already on Home, live readings must flow — SDK
+  /// `sample.warmup` can stay true for 120m after backend skip-warmup.
+  bool get isInSensorCooldownPhase => needsSensorWarmup;
+
   /// Hide live glucose / alerts / uploads until warm-up is fully complete.
-  bool get suppressWarmupReadings => isSensorWarming || isAwaitingSensorReady;
+  bool get suppressWarmupReadings => isInSensorCooldownPhase;
 
   /// BLE reports the sensor is ready to produce usable glucose after warm-up.
   bool get isBleSensorReady {
@@ -755,9 +775,6 @@ abstract class AppControllerBase extends ChangeNotifier {
   /// Home reload: ask the sensor for an instant 0xD4 frame, then refresh UI.
   bool refreshingLive = false;
 
-  /// Suppresses false "Sensor disconnected" toasts while reload reconnects.
-  bool _suppressDisconnectNotify = false;
-
   /// Instant live reading for Home refresh icon / pull-to-refresh.
   /// Bypasses the 5‑min Home card gate so the UI shows the new value immediately.
 
@@ -822,6 +839,12 @@ abstract class AppControllerBase extends ChangeNotifier {
   Future<void> refreshSensorSessionFromDb();
   /// Apply session payload from Home dashboard without a second HTTP call.
   Future<void> applyEmbeddedSensorSession(Map<String, dynamic> session);
+  Future<void> applyAuthSensorCooldown(Map<String, dynamic> authRes);
+  Future<void> restoreLocalSensorCooldown();
+  Future<void> applyAuthGlucoseThresholds(Map<String, dynamic> authRes);
+  Future<void> restoreLocalGlucoseThresholds();
+  Future<void> persistLocalGlucoseThresholds();
+  Future<void> _clearLocalDeviceState();
   Future<void> _clearStaleWarmupPrefsIfPastAge();
   Future<void> _clearDeviceSetupSkipped();
   Future<void> _restoreDeviceSetupSkipped();
@@ -923,7 +946,6 @@ class AppController extends AppControllerBase
       // Tokens + local device binding + cached "me" — NO network.
       authenticated = await api.restoreTokensOnly();
       if (authenticated) {
-        _binding = await api.storedBinding();
         final meOk = await hydrateMeFromLocal();
         if (!meOk) {
           // Cached me says inactive — force login again.
@@ -931,6 +953,16 @@ class AppController extends AppControllerBase
         } else if (_cachedProfileCompleted == null) {
           // Returning installs without the cache key: skip profile gate.
           profileCompleted = true;
+        }
+        // After Me email is known — never restore another account's binding.
+        if (authenticated) {
+          _binding = await api.storedBinding(accountId: userEmail);
+          // Offline-safe: cooldown from login file → warmup screen vs Home.
+          await restoreLocalSensorCooldown();
+          // Offline-safe: low/high thresholds for local glucose alerts.
+          await restoreLocalGlucoseThresholds();
+          // Show last local reading immediately — no internet required.
+          unawaited(restoreLastReadingForHome());
         }
       }
     } catch (e, stack) {
@@ -996,7 +1028,7 @@ class AppController extends AppControllerBase
       sdkVersion =
           '${await CgmSdk.version()} / ${await CgmSdk.algorithmVersion()}';
       wear = await CgmSdk.currentWear();
-      _binding ??= await api.storedBinding();
+      _binding ??= await api.storedBinding(accountId: userEmail);
       if (authenticated) {
         if (activeDevice != null || _binding != null || wear != null) {
           await _clearDeviceSetupSkipped();

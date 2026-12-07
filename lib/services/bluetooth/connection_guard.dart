@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:cgm_sdk/cgm_sdk.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
@@ -17,7 +16,7 @@ const String bluetoothDisabledPayload = 'bluetooth:disabled';
 
 /// Continuously watches phone Bluetooth ON/OFF (even off the Home tab) and:
 /// - shows a **global foreground dialog** when BT is disabled during monitoring
-/// - shows a **local** interruption notification when the app is in the background
+/// - shows a **sticky local** interruption notification until BT is ON again
 /// - requests BT enable from the dialog / notification action
 /// - asks the host to reconnect the sensor + flush queued readings when BT returns
 ///
@@ -34,8 +33,6 @@ class BluetoothConnectionGuard {
   bool _notifiedOff = false;
   bool _notifyInFlight = false;
   bool _dialogInFlight = false;
-  /// After "Continue without monitoring", do not re-show until BT is ON again.
-  bool _dialogSuppressedUntilBtOn = false;
   /// App UI visible — never show Flutter dialogs while backgrounded.
   bool _appInForeground = true;
 
@@ -59,11 +56,9 @@ class BluetoothConnectionGuard {
     _appInForeground = foreground;
     appLog('[BtGuard] appForeground=$foreground (was=$was)');
     if (foreground && !was) {
-      // Resume path also calls syncOnResume from AppController; still safe.
       unawaited(_onBecameForeground());
     } else if (!foreground && was && !_bluetoothOn) {
-      // Leaving UI while BT is off → local notification (no Flutter dialog).
-      unawaited(_presentBackgroundNotification());
+      unawaited(_presentStickyNotification());
     }
   }
 
@@ -77,13 +72,11 @@ class BluetoothConnectionGuard {
       return;
     }
     if (!on) {
-      // Still off — show dialog if monitoring and user has not dismissed it.
-      await _presentForegroundDialog();
+      await _handleBluetoothOff();
     }
   }
 
   Future<void> start() async {
-    // Always (re)bind the FBP listener — hot restart / late SDK init safe.
     await _adapterSub?.cancel();
     _pollTimer?.cancel();
     _started = true;
@@ -91,8 +84,6 @@ class BluetoothConnectionGuard {
     _bluetoothOn = _readAdapterOn();
     appLog('[BtGuard] start adapterOn=$_bluetoothOn');
 
-    // Listen directly to flutter_blue_plus (broadcast). Do not create a second
-    // BLE protocol listener — only the phone adapter ON/OFF stream.
     _adapterSub = FlutterBluePlus.adapterState.listen(
       (state) {
         appLog('[BtGuard] adapterState=${state.name}');
@@ -100,8 +91,6 @@ class BluetoothConnectionGuard {
           unawaited(_onAdapterChanged(true));
         } else if (state == BluetoothAdapterState.off ||
             state == BluetoothAdapterState.turningOff) {
-          // Treat turningOff as off so the alert fires as soon as the user
-          // toggles BT in the notification shade / Control Center.
           unawaited(_onAdapterChanged(false));
         }
       },
@@ -110,12 +99,23 @@ class BluetoothConnectionGuard {
       },
     );
 
-    // Backup poll — some OEMs drop adapter events while the shade is open.
+    // Backup poll — OEM drops + re-show dialog if it was dismissed while BT off.
     _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       final on = _readAdapterOn();
       if (on != _bluetoothOn) {
         appLog('[BtGuard] poll detected adapterOn=$on');
         unawaited(_onAdapterChanged(on));
+        return;
+      }
+      if (!on && (shouldMonitor?.call() ?? false)) {
+        if (_appInForeground &&
+            !AppNavigation.isBluetoothInterruptedDialogVisible &&
+            !_dialogInFlight) {
+          unawaited(_presentForegroundDialog());
+        }
+        if (!_notifiedOff && !_notifyInFlight) {
+          unawaited(_presentStickyNotification());
+        }
       }
     });
 
@@ -132,7 +132,6 @@ class BluetoothConnectionGuard {
         return false;
       }
       if (now == BluetoothAdapterState.on) return true;
-      // unknown / unauthorized — fall back to SDK view
       return CgmSdk.isBluetoothAdapterOn;
     } catch (_) {
       return CgmSdk.isBluetoothAdapterOn;
@@ -162,7 +161,6 @@ class BluetoothConnectionGuard {
     } else if (on && _monitoringInterrupted) {
       await _handleBluetoothOn();
     } else if (!on) {
-      // Still off — present dialog/notify if not already handled / suppressed.
       await _handleBluetoothOff();
     }
   }
@@ -189,26 +187,21 @@ class BluetoothConnectionGuard {
       return;
     }
 
+    // Sticky notification until BT is back on (foreground or background).
+    await _presentStickyNotification();
     if (_appInForeground) {
       await _presentForegroundDialog();
-    } else {
-      await _presentBackgroundNotification();
     }
   }
 
   Future<void> _presentForegroundDialog() async {
     if (!_appInForeground) return;
-    if (_dialogSuppressedUntilBtOn) {
-      appLog('[BtGuard] BT off — dialog suppressed (user continued)');
-      return;
-    }
     if (_dialogInFlight ||
         AppNavigation.isBluetoothInterruptedDialogVisible) {
       appLog('[BtGuard] BT off — dialog already visible/in-flight');
       return;
     }
 
-    // Defer a frame so the navigator/overlay exists after cold start.
     await Future<void>.delayed(Duration.zero);
     if (!_appInForeground || _bluetoothOn) return;
     if (!(shouldMonitor?.call() ?? false)) return;
@@ -218,20 +211,28 @@ class BluetoothConnectionGuard {
     try {
       await AppNavigation.showBluetoothInterruptedDialog(
         onEnableBluetooth: requestEnableBluetooth,
-        onContinueWithoutMonitoring: () {
-          _dialogSuppressedUntilBtOn = true;
-          appLog('[BtGuard] user chose continue without monitoring');
-        },
       );
     } catch (e, stack) {
       appLog('[BtGuard] dialog failed: $e\n$stack');
     } finally {
       _dialogInFlight = false;
     }
+
+    // If still off after dialog closed (should only happen via guard dismiss),
+    // poll will re-show; also try once immediately when still foreground.
+    if (!_bluetoothOn &&
+        _appInForeground &&
+        (shouldMonitor?.call() ?? false) &&
+        !AppNavigation.isBluetoothInterruptedDialogVisible) {
+      unawaited(Future<void>.delayed(const Duration(milliseconds: 400), () {
+        if (!_bluetoothOn && _appInForeground) {
+          unawaited(_presentForegroundDialog());
+        }
+      }));
+    }
   }
 
-  Future<void> _presentBackgroundNotification() async {
-    if (_appInForeground) return;
+  Future<void> _presentStickyNotification() async {
     if (_notifiedOff || _notifyInFlight) {
       appLog('[BtGuard] BT off — notify already shown/in-flight');
       return;
@@ -240,7 +241,7 @@ class BluetoothConnectionGuard {
 
     _notifyInFlight = true;
     _notifiedOff = true;
-    appLog('[BtGuard] BT off — showing local interruption notification');
+    appLog('[BtGuard] BT off — showing sticky interruption notification');
     try {
       await NotificationService.instance.showBluetoothInterruptedNotification();
       appLog('[BtGuard] interruption notification posted');
@@ -256,7 +257,6 @@ class BluetoothConnectionGuard {
     final wasInterrupted = _monitoringInterrupted || _notifiedOff;
     _monitoringInterrupted = false;
     _notifiedOff = false;
-    _dialogSuppressedUntilBtOn = false;
 
     AppNavigation.dismissBluetoothInterruptedDialog();
 

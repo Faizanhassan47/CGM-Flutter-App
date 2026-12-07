@@ -58,9 +58,7 @@ class BleConnectionStatus {
     );
   }
 
-  /// Home-specific labels (Bluetooth off / live / waiting).
-  /// [hasFreshLive] must be true for "Connected · live" — a GATT link alone
-  /// can sit idle with a stale last reading.
+  /// Home: only Connected or Disconnected (no live/waiting extras).
   static BleConnectionStatus forHome({
     required bool bluetoothOn,
     required bool showDisconnectError,
@@ -69,38 +67,19 @@ class BleConnectionStatus {
     required bool hasReading,
     bool hasFreshLive = true,
   }) {
-    if (!bluetoothOn) {
+    if (!bluetoothOn || showDisconnectError || !isBleLive) {
       return const BleConnectionStatus(
         kind: BleLinkUiKind.disconnected,
-        label: 'Bluetooth off',
+        label: 'Disconnected',
         icon: Icons.bluetooth_disabled_rounded,
         color: AppColors.danger,
       );
     }
-    if (showDisconnectError) {
-      return const BleConnectionStatus(
-        kind: BleLinkUiKind.disconnected,
-        label: 'Not connected',
-        icon: Icons.bluetooth_disabled_rounded,
-        color: AppColors.danger,
-      );
-    }
-    if (isBleLive && hasFreshLive) {
-      return BleConnectionStatus(
-        kind: BleLinkUiKind.connected,
-        label: hasReading ? 'Connected · live' : 'Connected · waiting',
-        icon: Icons.bluetooth_connected_rounded,
-        color: AppColors.success,
-      );
-    }
-    if (isBleLive && !hasFreshLive) {
-      return const BleConnectionStatus(
-        kind: BleLinkUiKind.reconnecting,
-        label: 'Connected · no new reading',
-        icon: Icons.bluetooth_searching_rounded,
-        color: AppTheme.primaryPurple,
-      );
-    }
-    return base;
+    return const BleConnectionStatus(
+      kind: BleLinkUiKind.connected,
+      label: 'Connected',
+      icon: Icons.bluetooth_connected_rounded,
+      color: AppColors.success,
+    );
   }
 }

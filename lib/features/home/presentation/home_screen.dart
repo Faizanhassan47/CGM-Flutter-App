@@ -38,9 +38,9 @@ class HomeScreen extends StatelessWidget {
           child: RefreshIndicator(
             color: AppTheme.primaryPurple,
             onRefresh: () async {
-              // Live/local first so Home shows the newest sensor reading,
-              // then refresh dashboard/DB (must not leave a stale card).
+              // Pull reading only — do not call reconnect (that flaps GATT).
               await controller.refreshLiveGlucose();
+              // Dashboard/DB after; never force BLE restore on scroll-refresh.
               await controller.ensureHomeReadingsLoaded(force: true);
             },
             child: ListView(

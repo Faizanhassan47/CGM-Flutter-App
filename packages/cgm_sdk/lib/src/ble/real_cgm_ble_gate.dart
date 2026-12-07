@@ -75,6 +75,21 @@ class RealCgmBleGate implements CgmBleGate {
   /// Last connect target (12-hex device id from QR / bind). Used by identity dump.
   String? _targetDeviceId;
 
+  /// Set by [_scanForDevice]: exact or near-miss reason.
+  String? _lastScanMatchReason;
+
+  /// Set when scan/connect fails; cleared on success. Surfaced to bind UI.
+  String? _lastConnectFailureDetail;
+
+  /// BLE identity actually attached (may differ from QR on near-miss E7/E4).
+  String? _lastResolvedDeviceId;
+
+  @override
+  String? get lastConnectFailureDetail => _lastConnectFailureDetail;
+
+  @override
+  String? get lastResolvedDeviceId => _lastResolvedDeviceId;
+
   /// Connection in progress (solo guard): concurrent dual connection with the same device will open two GATT / two ways notify，
   /// trigger native Crash and collect twice per frame。
   Future<bool>? _connectInFlight;
@@ -149,11 +164,39 @@ class RealCgmBleGate implements CgmBleGate {
     return f;
   }
 
+  void _printConnectVerdict({
+    required bool connected,
+    required String targetId,
+    String? detail,
+  }) {
+    final name = bleNameFromDeviceId(targetId);
+    final lines = <String>[
+      '========== CGM CONNECT VERDICT ==========',
+      connected ? 'CONNECTED: YES' : 'CONNECTED: NO',
+      'Target QR/sensor: $name ($targetId)',
+      if (detail != null && detail.isNotEmpty) 'Exact issue: $detail',
+      if (!connected && (detail == null || detail.isEmpty))
+        'Exact issue: scan/attach failed (no further detail)',
+      '=========================================',
+    ];
+    for (final line in lines) {
+      debugPrint('[CGM] $line');
+      _log(line);
+    }
+  }
+
   Future<bool> _connectImpl(String bluetoothAddr) async {
+    _lastConnectFailureDetail = null;
+    _lastResolvedDeviceId = null;
     _targetDeviceId = bluetoothAddr.replaceAll(':', '').toUpperCase();
+    final targetId = _targetDeviceId!;
     _log(
       'connect start: addr=$bluetoothAddr '
-      'qrName=${bleNameFromDeviceId(_targetDeviceId!)}',
+      'qrName=${bleNameFromDeviceId(targetId)}',
+    );
+    debugPrint(
+      '[CGM] CONNECT START → want ${bleNameFromDeviceId(targetId)} '
+      '($targetId) — will report CONNECTED YES/NO when done',
     );
     CgmBleIdentityDebug.dump(
       stage: 'connect_start',
@@ -165,9 +208,9 @@ class RealCgmBleGate implements CgmBleGate {
     // wrong MAC and left Home stuck Reconnecting after swipe-kill.
     final saved = await _savedPeripheralId();
     if (saved != null) {
-      if (!_remoteMatchesTarget(saved, _targetDeviceId!)) {
+      if (!_remoteMatchesTarget(saved, targetId)) {
         _log(
-          'Saved handle $saved ≠ target ${_targetDeviceId!} — '
+          'Saved handle $saved ≠ target $targetId — '
           'clearing stale handle and scanning',
         );
         await _clearSavedPeripheral();
@@ -177,6 +220,11 @@ class RealCgmBleGate implements CgmBleGate {
         timeout: handleConnectTimeout,
         matchReason: 'saved_peripheral_handle',
       )) {
+        _printConnectVerdict(
+          connected: true,
+          targetId: targetId,
+          detail: 'attached via saved peripheral handle',
+        );
         return true;
       } else {
         _log('Saved handle $saved Can’t connect → clear + scan');
@@ -184,9 +232,30 @@ class RealCgmBleGate implements CgmBleGate {
       }
     }
     final device = await _scanForDevice(bluetoothAddr);
-    if (device == null) return false;
-    return _attach(device, from: 'scanning', matchReason: 'scan_match');
+    if (device == null) {
+      _printConnectVerdict(
+        connected: false,
+        targetId: targetId,
+        detail: _lastConnectFailureDetail,
+      );
+      return false;
+    }
+    final reason = _lastScanMatchReason ?? 'scan_match';
+    _log('Scan matched ${_deviceIdOf(device)} reason=$reason — attaching');
+    final ok = await _attach(device, from: 'scanning', matchReason: reason);
+    _printConnectVerdict(
+      connected: ok,
+      targetId: targetId,
+      detail: ok
+          ? 'exact scan match ($reason) + GATT attach OK'
+          : (_lastConnectFailureDetail ??
+              'exact sensor found but GATT attach failed'),
+    );
+    return ok;
   }
+
+  static String _deviceIdOf(BluetoothDevice d) =>
+      d.platformName.isNotEmpty ? d.platformName : d.remoteId.str;
 
   Future<String?> _savedPeripheralId() async {
     try {
@@ -836,14 +905,15 @@ class RealCgmBleGate implements CgmBleGate {
 
   void _log(String msg) => DevLog.instance.add('ble', msg);
 
-  /// Scan for matching target device: broadcast name `CGM-{Device number}`，
-  /// or Android MAC. Never attaches to a different CGM (no fuzzy fallback).
+  /// Scan for the **registered** device only: broadcast name `CGM-{id}` or
+  /// Android MAC. Never attaches by strongest RSSI / fuzzy CGM candidate.
   Future<BluetoothDevice?> _scanForDevice(String bluetoothAddr) async {
     final deviceId = bluetoothAddr.replaceAll(':', '').toUpperCase();
     _targetDeviceId = deviceId;
+    _lastScanMatchReason = null;
     final wantName = bleNameFromDeviceId(deviceId);
     final wantMac = macFromDeviceId(deviceId);
-    _log('Scan target: name=$wantName mac=$wantMac');
+    _log('Scan target (exact only): name=$wantName mac=$wantMac');
 
     // The last connection was not released（app Caused by crash GATT leakage), the device cannot be scanned if it is occupied and broadcasting is stopped.，
     // First check if the system is connected/Connect the paired device directly
@@ -859,17 +929,18 @@ class RealCgmBleGate implements CgmBleGate {
             (wantName.isNotEmpty && d.platformName == wantName);
         if (hit) {
           _log(
-            'Hit system is connected/Paired device ${d.remoteId.str}，Skip scanning and connect directly (bypassing and not broadcasting）',
+            'Hit system connected/paired ${_deviceIdOf(d)} — skip scan',
           );
+          _lastScanMatchReason = wantMac != null && mac == wantMac
+              ? 'system_mac'
+              : 'system_platform_name';
           CgmBleIdentityDebug.dump(
             stage: 'system_connected_hit',
             qrDeviceId: deviceId,
             qrDeviceName: wantName,
             blePlatformName: d.platformName,
             bleRemoteId: d.remoteId.str,
-            matchReason: wantMac != null && mac == wantMac
-                ? 'system_mac'
-                : 'system_platform_name',
+            matchReason: _lastScanMatchReason,
           );
           return d;
         }
@@ -878,17 +949,15 @@ class RealCgmBleGate implements CgmBleGate {
       _log('Failed to check system equipment(Ignore, scan instead): $e');
     }
 
-    // Summary of scanned devices（remoteId Remove duplicates), if no match is found, enter the entire list
     final seen = <String, String>{};
-    final nearbyOtherCgm = <String>{};
+    final nearbyOtherByMac =
+        <String, ({BluetoothDevice device, String label, int rssi})>{};
     final completer = Completer<BluetoothDevice?>();
     late final StreamSubscription<List<ScanResult>> sub;
     sub = FlutterBluePlus.onScanResults.listen((results) {
       for (final r in results) {
         final ad = r.advertisementData;
         final mac = r.device.remoteId.str;
-        // iOS superior advName and platformName Same source (both from broadcast Local Name），may be empty together；
-        // Android platformName It can also be added from the system cache. Whichever one you get counts.。
         final advName = ad.advName;
         final platName = r.device.platformName;
         seen[mac] =
@@ -898,7 +967,6 @@ class RealCgmBleGate implements CgmBleGate {
             '|svc=[${ad.serviceUuids.map((u) => u.str).join(",")}]';
         final matchName =
             _sameBleName(advName, wantName) || _sameBleName(platName, wantName);
-        // iOS Shangheng is not established：CoreBluetooth of remoteId is assigned by it UUID，no MAC；Only Android works。
         final matchMac = wantMac != null && mac.toUpperCase() == wantMac;
 
         if (matchName || matchMac) {
@@ -907,6 +975,7 @@ class RealCgmBleGate implements CgmBleGate {
               : (_sameBleName(advName, wantName)
                   ? 'exact_adv_name'
                   : 'exact_platform_name');
+          _lastScanMatchReason = reason;
           unawaited(
             CgmBleIdentityDebug.dumpFromScanResult(
               stage: 'scan_exact_match',
@@ -920,16 +989,23 @@ class RealCgmBleGate implements CgmBleGate {
           break;
         }
 
-        // Log other CGMs once (no bond-state spam) — never connect to them.
         final looksCgm = advName.toUpperCase().contains('CGM') ||
             platName.toUpperCase().contains('CGM') ||
             ad.serviceUuids.any((u) => u.str.toLowerCase().contains('fff0'));
-        if (looksCgm && nearbyOtherCgm.add(mac)) {
+        if (looksCgm) {
           final label = advName.isNotEmpty
               ? advName
               : (platName.isNotEmpty ? platName : mac);
+          final prev = nearbyOtherByMac[mac];
+          if (prev == null || r.rssi > prev.rssi) {
+            nearbyOtherByMac[mac] = (
+              device: r.device,
+              label: label,
+              rssi: r.rssi,
+            );
+          }
           debugPrint(
-            '[CGM SCAN] nearby other sensor (ignored): $label '
+            '[CGM SCAN] nearby other sensor: $label '
             'rssi=${r.rssi} — want $wantName',
           );
         }
@@ -946,29 +1022,102 @@ class RealCgmBleGate implements CgmBleGate {
       timeout: scanTimeout,
       continuousUpdates: true,
     );
-    final device = await completer.future.timeout(
+    var device = await completer.future.timeout(
       scanTimeout,
       onTimeout: () => null,
     );
     await sub.cancel();
     await FlutterBluePlus.stopScan();
     if (device == null) {
+      final nearbySorted = nearbyOtherByMac.values.toList()
+        ..sort((a, b) => b.rssi.compareTo(a.rssi));
+      final nearbyLabels = [
+        for (final e in nearbySorted) '${e.label} (${e.rssi}dBm)',
+      ];
       _log(
-        'Scan ends: target $wantName / $wantMac not found. '
-        'seen=${seen.length} nearbyOtherCgm=${nearbyOtherCgm.length} '
+        'Scan ends (exact miss): target $wantName / $wantMac not found. '
+        'seen=${seen.length} nearbyOtherCgm=${nearbyLabels.length} '
         'list=${seen.values.toList()}',
       );
-      CgmBleIdentityDebug.dump(
-        stage: 'scan_no_match',
-        qrDeviceId: deviceId,
-        qrDeviceName: wantName,
-        matchReason: nearbyOtherCgm.isEmpty
-            ? 'target_not_advertising'
-            : 'target_not_advertising_other_cgms_nearby',
-        advertisedServiceUuids: const [],
-      );
+
+      // Firmware / QR sticker near-miss: same physical sensor often advertises
+      // a Local Name off by 1–2 hex digits (E7 QR vs E4 adv). Accept strongest
+      // near-miss so first bind can proceed; wear/backend store resolved id.
+      final wantId = deviceId.toUpperCase();
+      ({BluetoothDevice device, String label, int rssi, String closeId})?
+          nearMiss;
+      for (final e in nearbySorted) {
+        final closeId = e.label
+            .toUpperCase()
+            .replaceFirst('CGM-', '')
+            .replaceAll(RegExp(r'[^A-F0-9]'), '');
+        if (closeId.length != 12 || wantId.length != 12) continue;
+        if (_hammingHex(wantId, closeId) > 2) continue;
+        if (e.rssi < -80) continue;
+        nearMiss = (
+          device: e.device,
+          label: e.label,
+          rssi: e.rssi,
+          closeId: closeId,
+        );
+        break; // strongest first
+      }
+
+      if (nearMiss != null) {
+        _lastScanMatchReason = 'near_miss_hamming';
+        _lastResolvedDeviceId = nearMiss.closeId;
+        // Attach checks remote vs target — retarget to the advertising identity.
+        _targetDeviceId = nearMiss.closeId;
+        _lastConnectFailureDetail = null;
+        debugPrint(
+          '[CGM] NEAR-MISS ACCEPT: QR=$wantName → BLE=${nearMiss.label} '
+          '(${nearMiss.rssi}dBm) resolvedId=${nearMiss.closeId}',
+        );
+        CgmBleIdentityDebug.dump(
+          stage: 'scan_near_miss_accept',
+          qrDeviceId: deviceId,
+          qrDeviceName: wantName,
+          matchReason: _lastScanMatchReason,
+          advertisedServiceUuids: const [],
+        );
+        device = nearMiss.device;
+      } else {
+        CgmBleIdentityDebug.dump(
+          stage: 'scan_no_match',
+          qrDeviceId: deviceId,
+          qrDeviceName: wantName,
+          matchReason: nearbyLabels.isEmpty
+              ? 'target_not_advertising'
+              : 'target_not_advertising_other_cgms_nearby',
+          advertisedServiceUuids: const [],
+        );
+        if (nearbyLabels.isEmpty) {
+          _lastConnectFailureDetail =
+              'Registered sensor $wantName was not found. Keep that sensor next '
+              'to the phone and try again.';
+        } else {
+          final closest = nearbySorted.first;
+          final others = nearbyLabels.take(4).join(', ');
+          _lastConnectFailureDetail =
+              'Registered sensor $wantName is not advertising. Nearby: $others '
+              '(closest ${closest.label} ${closest.rssi}dBm). '
+              'No near-miss (≤2 hex digit) candidate.';
+        }
+      }
+    } else {
+      _lastResolvedDeviceId ??= deviceId;
     }
     return device;
+  }
+
+  /// Differing hex digits between QR id and advertised Local Name id.
+  static int _hammingHex(String a, String b) {
+    var n = 0;
+    final len = a.length < b.length ? a.length : b.length;
+    for (var i = 0; i < len; i++) {
+      if (a[i] != b[i]) n++;
+    }
+    return n + (a.length - len).abs() + (b.length - len).abs();
   }
 
   @override

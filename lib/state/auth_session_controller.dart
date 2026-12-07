@@ -155,8 +155,87 @@ mixin AuthSessionControllerMixin on AppControllerBase {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('pref_push', pushNotifications);
       await prefs.setBool('pref_critical', criticalAlerts);
+      unawaited(persistLocalGlucoseThresholds());
     }
     notifyListeners();
+  }
+
+  /// Login `glucoseThresholds` → memory + Circle Media/Data file.
+  @override
+  Future<void> applyAuthGlucoseThresholds(Map<String, dynamic> authRes) async {
+    final raw = authRes['glucoseThresholds'] is Map
+        ? Map<String, dynamic>.from(authRes['glucoseThresholds'] as Map)
+        : (authRes['user'] is Map
+            ? Map<String, dynamic>.from(authRes['user'] as Map)
+            : null);
+    if (raw == null) return;
+    if (raw['targetLow'] != null) {
+      targetLow = (raw['targetLow'] as num).toDouble();
+    }
+    if (raw['targetHigh'] != null) {
+      targetHigh = (raw['targetHigh'] as num).toDouble();
+    }
+    if (raw['urgentLowThreshold'] != null) {
+      urgentLowThreshold = (raw['urgentLowThreshold'] as num).toDouble();
+    }
+    if (raw['urgentHighThreshold'] != null) {
+      urgentHighThreshold = (raw['urgentHighThreshold'] as num).toDouble();
+    }
+    if (raw['criticalGlucoseAlertsEnabled'] != null) {
+      criticalAlerts = raw['criticalGlucoseAlertsEnabled'] == true;
+    }
+    if (raw['pushNotificationsEnabled'] != null) {
+      pushNotifications = raw['pushNotificationsEnabled'] == true;
+    }
+    await persistLocalGlucoseThresholds();
+    debugPrint(
+      '[Auth] thresholds low=$targetLow high=$targetHigh '
+      'urgentLow=$urgentLowThreshold urgentHigh=$urgentHighThreshold',
+    );
+  }
+
+  @override
+  Future<void> restoreLocalGlucoseThresholds() async {
+    final t = await GlucoseThresholdsStore.instance.load(
+      accountId: userEmail,
+    );
+    if (t == null) return;
+    if (t['targetLow'] != null) {
+      targetLow = (t['targetLow'] as num).toDouble();
+    }
+    if (t['targetHigh'] != null) {
+      targetHigh = (t['targetHigh'] as num).toDouble();
+    }
+    if (t['urgentLowThreshold'] != null) {
+      urgentLowThreshold = (t['urgentLowThreshold'] as num).toDouble();
+    }
+    if (t['urgentHighThreshold'] != null) {
+      urgentHighThreshold = (t['urgentHighThreshold'] as num).toDouble();
+    }
+    if (t['criticalGlucoseAlertsEnabled'] != null) {
+      criticalAlerts = t['criticalGlucoseAlertsEnabled'] == true;
+    }
+    if (t['pushNotificationsEnabled'] != null) {
+      pushNotifications = t['pushNotificationsEnabled'] == true;
+    }
+    debugPrint(
+      '[Auth] offline thresholds restored low=$targetLow high=$targetHigh',
+    );
+  }
+
+  @override
+  Future<void> persistLocalGlucoseThresholds() async {
+    await GlucoseThresholdsStore.instance.save(
+      accountId: userEmail,
+      thresholds: {
+        'targetLow': targetLow,
+        'targetHigh': targetHigh,
+        'urgentLowThreshold': urgentLowThreshold,
+        'urgentHighThreshold': urgentHighThreshold,
+        'criticalGlucoseAlertsEnabled': criticalAlerts,
+        'pushNotificationsEnabled': pushNotifications,
+      },
+    );
   }
   Future<void> _seedMeFromAuthUser(Map? userMap) async {
     if (userMap is! Map) return;
@@ -336,15 +415,29 @@ mixin AuthSessionControllerMixin on AppControllerBase {
     } else {
       emailVerified = true;
     }
+    // Never keep previous account's glucose on screen across login.
+    history = [];
+    latest = null;
+    lastLiveAt = null;
+    _clearHomeDisplayed();
+    HomeRepository.instance.clear();
     // Prefer last local skip / binding so root can leave Login immediately.
     if (!forceDeviceSetup) {
       await _restoreDeviceSetupSkipped();
-      _binding ??= await api.storedBinding();
+      // Account-scoped — do not inherit another user's device binding.
+      _binding = await api.storedBinding(accountId: userEmail);
     } else {
       await _clearDeviceSetupSkipped();
+      _binding = null;
     }
     // Seed me from auth payload, then one network refresh (login / create only).
     await _seedMeFromAuthUser(userMap is Map ? userMap : null);
+    // Login returns sensorCooldown / sensorSession — persist + route cooldown vs Home.
+    await applyAuthSensorCooldown(res);
+    // Login returns glucoseThresholds — persist for offline local alerts.
+    await applyAuthGlucoseThresholds(res);
+    // Paint this account's last local Home reading immediately (no internet).
+    unawaited(restoreLastReadingForHome());
     // Route away from Login now — device hydrate in background.
     _bumpSession();
     notifyListeners();
@@ -613,12 +706,14 @@ mixin AuthSessionControllerMixin on AppControllerBase {
       wear = null;
       history = [];
       latest = null;
+      lastLiveAt = null;
       _clearHomeDisplayed();
       deviceStatus = null;
       // Keep warmup prefs + scheduled "app is ready" notification so the
       // 2h wall-clock timer continues across logout / login.
       activeSensor = null;
       activeDevice = null;
+      activeSensorSession = null;
       _binding = null;
       alerts = [];
       alertsHasMore = false;

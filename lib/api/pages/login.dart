@@ -12,7 +12,8 @@ abstract final class LoginApis {
   /// cached locally — other screens read MeStore, not this GET again.
   static const afterLogin = <ApiEndpoint>[
     Endpoints.me,
-    Endpoints.sensorsActive,
+    // Endpoints.sensorsActive, // disabled: do not hit GET api/Sensors/active
+    // Endpoints.sensorSession, // disabled: do not hit GET api/sensor/session
     Endpoints.notificationEndpoints,
     Endpoints.glucoseHub,
   ];

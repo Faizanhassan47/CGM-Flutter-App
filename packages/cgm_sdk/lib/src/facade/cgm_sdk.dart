@@ -245,9 +245,11 @@ class CgmSdk {
           ),
         );
         if (outcome.connectionFailed) {
+          final detail = c.gate.lastConnectFailureDetail;
           throw CgmSdkException(
             CgmErrorCode.connectFailed,
-            'Failed to connect to the device, please move closer to the device and try again',
+            detail ??
+                'Failed to connect to the device, please move closer to the device and try again',
           );
         }
         switch (outcome.reject) {
@@ -366,20 +368,37 @@ class CgmSdk {
     }
   }
 
-  /// Reopen / lifecycle restore: cancel reconnect backoff and run collection
-  /// start (GATT + notifies + 0xD3 backfill). Prefer this over a separate
-  /// [connect] call so lifecycle / BtGuard / Home share one serialized path.
+  /// Reopen / lifecycle restore for an **existing** wear session (not first bind).
+  /// Cancels reconnect backoff and restores GATT + notifies + 0xD3 backfill +
+  /// live collector. Prefer this over a separate [connect] so lifecycle /
+  /// BtGuard / Home share one serialized path. Does not re-run activation.
   static Future<void> restoreSensorLink() async {
     final c = _c;
     if (c == null) return;
-    if (await c.wearRepo.currentWearSnapshot() == null) return;
+    final snap = await c.wearRepo.currentWearSnapshot();
+    if (snap == null) {
+      c.log('restoreSensorLink: no wear session — skip');
+      return;
+    }
     c.checkAdapterOn();
     await c.exclusive(() async {
-      c.log('restoreSensorLink');
-      c.connecting = true;
-      c.refreshConnection();
+      final alreadyLinked = c.runner.isDeviceLinked;
+      c.log(
+        'restoreSensorLink wearId=${snap.wearId} '
+        'active=${snap.activeTime.toIso8601String()} '
+        'linkedBefore=$alreadyLinked',
+      );
+      // Do not flip connecting=true when already linked — that forced the UI
+      // into Reconnecting and late stream subscribers missed the connected event.
+      if (!alreadyLinked) {
+        c.connecting = true;
+        c.refreshConnection();
+      }
       try {
         await c.runner.nudgeNow();
+        c.log(
+          'restoreSensorLink done linked=${c.runner.isDeviceLinked}',
+        );
       } finally {
         c.connecting = false;
         c.refreshConnection();
@@ -658,6 +677,14 @@ class CgmSdk {
 
   static Stream<CgmConnectionState> get connectionState =>
       _core().connState.stream;
+
+  /// Current derived link state (for seeding UI after attach — broadcast
+  /// streams do not replay the last event to late subscribers).
+  static CgmConnectionState get currentConnectionState {
+    final c = _c;
+    if (c == null) return CgmConnectionState.disconnected;
+    return c._deriveConnection();
+  }
   static Stream<DeviceStatus> get deviceStatus => _core().devStatus.stream;
   static Stream<GlucoseSample> get glucose => _core().glucoseCtrl.stream;
   static Stream<AlgoResult> get algoResult => _core().algoCtrl.stream;

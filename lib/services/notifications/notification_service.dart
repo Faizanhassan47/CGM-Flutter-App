@@ -128,6 +128,27 @@ class NotificationService {
   static const int sensorReadyNotificationId = 190001;
   static const int bluetoothInterruptedNotificationId = 190010;
 
+  /// Dedup: local BLE alert already shown → skip same FCM when sync goes online.
+  static String? lastLocalGlucoseAlertType;
+  static DateTime? lastLocalGlucoseAlertAt;
+  static const _localGlucoseAlertDedupe = Duration(minutes: 15);
+
+  /// Call when a local (offline/BLE) glucose alert is shown.
+  static void markLocalGlucoseAlert(String alertType) {
+    lastLocalGlucoseAlertType = alertType;
+    lastLocalGlucoseAlertAt = DateTime.now();
+  }
+
+  /// Suppress FCM only if THIS device already showed a local BLE alert.
+  /// Parent phones never marked a local alert → they still get one push.
+  static bool shouldSuppressFcmGlucoseAlert({required String alertType}) {
+    final at = lastLocalGlucoseAlertAt;
+    final type = lastLocalGlucoseAlertType;
+    if (at == null || type == null || type.isEmpty) return false;
+    if (type != alertType) return false;
+    return DateTime.now().difference(at) < _localGlucoseAlertDedupe;
+  }
+
   bool _initialized = false;
   bool _listenersBound = false;
   String? _fcmToken;
@@ -379,6 +400,16 @@ class NotificationService {
     final notification = message.notification;
     if (notification == null) return;
     final type = message.data['type']?.toString() ?? '';
+    if (type == 'glucose_alert') {
+      final alertType = message.data['alertType']?.toString() ?? '';
+      if (shouldSuppressFcmGlucoseAlert(alertType: alertType)) {
+        debugPrint(
+          '[FCM] skip duplicate glucose alert type=$alertType '
+          '(already notified locally on this device)',
+        );
+        return;
+      }
+    }
     final isWellness =
         type.startsWith('wellness') || type.contains('meal') || type.contains('water');
     final details = NotificationDetails(
@@ -714,10 +745,10 @@ class NotificationService {
     debugPrint('[Notifications] posting Bluetooth interrupted alert');
     await _localNotifications.show(
       id: bluetoothInterruptedNotificationId,
-      title: 'Glucose monitoring interrupted',
+      title: 'Bluetooth is off',
       body:
-          'Bluetooth is disabled. Your sensor cannot transmit live glucose '
-          'readings. Please enable Bluetooth to resume monitoring.',
+          'Turn Bluetooth on to resume live glucose monitoring. '
+          'This alert stays until Bluetooth is enabled.',
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
           bluetoothChannelId,
@@ -728,15 +759,17 @@ class NotificationService {
           priority: Priority.max,
           playSound: true,
           enableVibration: true,
+          ongoing: true,
+          autoCancel: false,
           visibility: NotificationVisibility.public,
           category: AndroidNotificationCategory.alarm,
-          ticker: 'Glucose monitoring interrupted — enable Bluetooth',
+          ticker: 'Bluetooth off — enable to resume monitoring',
           actions: const <AndroidNotificationAction>[
             AndroidNotificationAction(
               bluetoothEnableAction,
               'Enable Bluetooth',
               showsUserInterface: true,
-              cancelNotification: true,
+              cancelNotification: false,
             ),
           ],
         ),

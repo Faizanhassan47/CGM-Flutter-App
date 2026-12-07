@@ -102,36 +102,53 @@ mixin WellnessControllerMixin on AppControllerBase, AuthSessionControllerMixin {
     double? urgentLow,
     double? urgentHigh,
   }) async {
+    if (!(low < high)) {
+      throw StateError('Low threshold must be below high threshold.');
+    }
     await _run(() async {
+      final nextUrgentLow = urgentLow ?? urgentLowThreshold;
+      final nextUrgentHigh = urgentHigh ?? urgentHighThreshold;
+
+      // 1) Apply in memory + Circle Media/Data immediately (offline alerts).
+      targetLow = low;
+      targetHigh = high;
+      urgentLowThreshold = nextUrgentLow;
+      urgentHighThreshold = nextUrgentHigh;
+      await persistLocalGlucoseThresholds();
+      notifyListeners();
+      debugPrint(
+        '[Thresholds] local saved low=$targetLow high=$targetHigh '
+        'urgentLow=$urgentLowThreshold urgentHigh=$urgentHighThreshold',
+      );
+
+      // 2) Persist to PatientProfile in the database.
       final res = await api.updateProfile(
         fullName: fullName,
         preferredGlucoseUnit: preferredGlucoseUnit,
         targetLow: low,
         targetHigh: high,
-        urgentLowThreshold: urgentLow ?? urgentLowThreshold,
-        urgentHighThreshold: urgentHigh ?? urgentHighThreshold,
+        urgentLowThreshold: nextUrgentLow,
+        urgentHighThreshold: nextUrgentHigh,
       );
       if (res['targetLow'] != null) {
         targetLow = (res['targetLow'] as num).toDouble();
-      } else {
-        targetLow = low;
       }
       if (res['targetHigh'] != null) {
         targetHigh = (res['targetHigh'] as num).toDouble();
-      } else {
-        targetHigh = high;
       }
       if (res['urgentLowThreshold'] != null) {
         urgentLowThreshold = (res['urgentLowThreshold'] as num).toDouble();
-      } else if (urgentLow != null) {
-        urgentLowThreshold = urgentLow;
       }
       if (res['urgentHighThreshold'] != null) {
         urgentHighThreshold = (res['urgentHighThreshold'] as num).toDouble();
-      } else if (urgentHigh != null) {
-        urgentHighThreshold = urgentHigh;
       }
+      // Keep local file in sync with whatever the DB returned.
+      await persistLocalGlucoseThresholds();
       notifyListeners();
+      debugPrint(
+        '[Thresholds] DB saved low=$targetLow high=$targetHigh '
+        'urgentLow=$urgentLowThreshold urgentHigh=$urgentHighThreshold',
+      );
     });
   }
 }

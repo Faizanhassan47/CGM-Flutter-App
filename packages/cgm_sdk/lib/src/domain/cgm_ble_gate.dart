@@ -73,6 +73,14 @@ abstract class CgmBleGate {
 
   /// link state flow：false=disconnect，true=Connected; the collection side stops output accordingly. initiative [disconnect] No incident。
   Stream<bool> get connectionChanges => const Stream<bool>.empty();
+
+  /// Human-readable reason when the last [connect] failed to find/attach the
+  /// QR target (e.g. other CGMs nearby). Null after a successful connect.
+  String? get lastConnectFailureDetail => null;
+
+  /// Device id actually attached after [connect] (12 hex / MAC). May differ
+  /// from the QR target when a near-miss BLE name was accepted (E7 QR / E4 adv).
+  String? get lastResolvedDeviceId => null;
 }
 
 /// test / The desktop is implemented with fake: a healthy unused device by default, which can be overridden item by item to simulate each rejection state.。
@@ -106,6 +114,12 @@ class MockCgmBleGate implements CgmBleGate {
 
   @override
   Stream<bool> get connectionChanges => connectionController.stream;
+
+  @override
+  String? get lastConnectFailureDetail => null;
+
+  @override
+  String? get lastResolvedDeviceId => null;
 
   /// Push the simulated device here once FLASH Full（0xF1）。
   final flashOverflowController = StreamController<void>.broadcast();

@@ -349,12 +349,18 @@ class GlucoseCollectionRunner {
       _sweepStateLoaded =
           false; // Change wear：Go read a new book during the next round of inspection wear own share
     }
-    // The short-circuit is allowed only if the recovery has been successfully completed; if the recovery is not completed, several chances to try again will be given, otherwise the entire section will be disconnected and permanently lost.。
+    // Short-circuit only when live collection is actually running. After a
+    // soft pause (_liveCollector cleared), we must reconnect + restore notifies.
     final backfillPending =
         _backfillDoneWearId != wearId && _backfillRetries < _maxBackfillRetries;
     if (_runningWearId == wearId &&
         calFp == _runningCalFp &&
-        !backfillPending) {
+        !backfillPending &&
+        _liveCollector != null) {
+      DevLog.instance.add(
+        'ble',
+        'ensureRunning short-circuit: wear=$wearId live collector already up',
+      );
       return;
     }
     if (_runningWearId == wearId && calFp == _runningCalFp) {
@@ -1203,6 +1209,7 @@ class GlucoseCollectionRunner {
     _backfillSweepTimer = null;
     await _takeEarlyBuffer();
     _lastRealFrameAt = null;
+    _liveSinceAt = null;
     LinkActivity.reset();
     _collector?.stop();
     _liveCollector?.stop();
@@ -1244,17 +1251,45 @@ class GlucoseCollectionRunner {
   });
 
   /// App lifecycle / FGS nudge: cancel pending backoff and reconnect **now**
-  /// if collection is not healthy. No-op when already running.
+  /// if collection is not healthy. Reuses a healthy live link; forces restore
+  /// when the collector is missing or packets have gone stale.
   Future<void> nudgeNow() => _enqueue(() async {
-    if (adapterMonitor != null && !adapterMonitor!.isOnNow) return;
-    if (isRunning && _liveCollector != null) {
-      await foregroundService?.ensureRunning();
+    if (adapterMonitor != null && !adapterMonitor!.isOnNow) {
+      DevLog.instance.add('ble', 'nudgeNow skipped: Bluetooth adapter off');
       return;
+    }
+    if (isRunning && _liveCollector != null) {
+      // Prefer last 0xB0; else time since live collector started (grace for 1st packet).
+      final anchor = _lastRealFrameAt ?? _liveSinceAt;
+      final age =
+          anchor == null ? null : DateTime.now().difference(anchor);
+      final healthy =
+          age != null && age < const Duration(minutes: 3);
+      if (healthy && anchor != null && age != null) {
+        await foregroundService?.ensureRunning();
+        DevLog.instance.add(
+          'ble',
+          'nudgeNow: live link healthy '
+          '(anchor=${anchor.toIso8601String()} age=${age.inSeconds}s '
+          'hadFrame=${_lastRealFrameAt != null}) → FGS only',
+        );
+        return;
+      }
+      DevLog.instance.add(
+        'ble',
+        'nudgeNow: live collector stale/unhealthy '
+        '(anchor=${anchor?.toIso8601String() ?? "none"} '
+        'age=${age?.inSeconds}s) → pause + reconnect + restore notifies',
+      );
+      await _pauseCollectorsForReconnect();
     }
     _reconnectTries = 0;
     _retryTimer?.cancel();
     _retryTimer = null;
-    DevLog.instance.add('ble', 'nudgeNow→ensureRunning (immediate)');
+    DevLog.instance.add(
+      'ble',
+      'nudgeNow→ensureRunning (immediate restore: GATT+notify+0xD3+live)',
+    );
     await _ensureRunningImpl();
   });
 

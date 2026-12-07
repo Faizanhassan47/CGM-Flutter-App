@@ -36,44 +36,56 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
     if (forceSetup) {
       await _clearLocalDeviceState();
       await _clearDeviceSetupSkipped();
-      // Still verify sensor_sessions so a mid-warmup login shows the timer.
-      try {
-        await _syncSensorSession().timeout(const Duration(seconds: 8));
-      } catch (_) {}
       try {
         await ensureHomeReadingsLoaded().timeout(const Duration(seconds: 12));
       } catch (_) {}
       return;
     }
-    // Load backend device first (keeps binding). Do not wipe local state
-    // before this — that made needsDeviceSetup flip true and blocked Home.
+
+    // Sensors/active + sensor/session disabled: home/dashboard is the source of
+    // truth. Load it BEFORE BLE restore so leftover SDK wear cannot lock the
+    // network or flash the warm-up timer for a no-sensor account.
     try {
-      await loadActiveDeviceAndSensor().timeout(const Duration(seconds: 8));
+      await ensureHomeReadingsLoaded().timeout(const Duration(seconds: 12));
     } catch (_) {}
-    // Always hit sensor_sessions API after login (DB countdown verify).
-    try {
-      await _syncSensorSession().timeout(const Duration(seconds: 8));
-    } catch (_) {}
-    if (sdkReady) {
-      try {
-        wear = await CgmSdk.currentWear();
-      } catch (_) {}
-    }
-    // Persist local cache only when DB confirmed warming_up with time left.
+
     final sessionStatus =
         '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
     final warmingNow = sessionStatus == 'warming_up' &&
         SensorSessionStore.remaining(activeSensorSession) > Duration.zero;
+    final hasServerSensor = activeSensor != null ||
+        (activeSensorSession != null && sessionStatus != 'ended');
+
+    // Dashboard success with no sensor already cleared binding in
+    // `_applyHomeDashboard`. Skip BLE so leftover SDK wear cannot return.
+    // If dashboard failed offline, binding may still exist — keep restore.
+    if (!hasServerSensor && _binding == null && activeDevice == null) {
+      debugPrint(
+        '[Auth] no server sensor / no local binding — skip BLE restore',
+      );
+      try {
+        wear = null;
+      } catch (_) {}
+      await _restoreDeviceSetupSkipped();
+      _bumpSession();
+      _bumpTelemetry();
+      return;
+    }
+
     if (warmingNow) {
       await _restoreWarmupDeadline(scheduleNotification: false);
+    }
+    if (sdkReady) {
+      try {
+        wear = await CgmSdk.currentWear();
+      } catch (_) {}
     }
     if (activeDevice != null || _binding != null || wear != null) {
       await _clearDeviceSetupSkipped();
     } else {
       await _restoreDeviceSetupSkipped();
     }
-    // Logout only soft-disconnects BLE — reconnect the paired sensor after
-    // login (same path as BT-restored / Sensor Management → Reconnect).
+    // Reconnect BLE only when this account actually has a server sensor.
     if (sdkReady &&
         (wear != null ||
             hasPairedSensor ||
@@ -85,24 +97,14 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       }
       try {
         await CgmSdk.syncBluetoothAdapterState();
+        debugPrint('[Auth] session restore → ensureBleBackgroundCollection');
         await ensureBleBackgroundCollection();
-        try {
-          await CgmSdk.connect();
-        } catch (e) {
-          debugPrint('[Auth] BLE connect after login: $e');
-        }
       } catch (e, stack) {
         reportAppError('AppController.syncDeviceAfterAuth.ble', e, stack);
       }
       if (sdkReady && !BluetoothConnectionGuard.instance.isStarted) {
         unawaited(_startBluetoothConnectionGuard());
       }
-    }
-    // Warm-up screen: no Home/dashboard APIs — lock engages on _bumpSession.
-    if (!warmingNow) {
-      try {
-        await ensureHomeReadingsLoaded().timeout(const Duration(seconds: 12));
-      } catch (_) {}
     }
     _bumpSession();
     _bumpTelemetry();
@@ -299,30 +301,53 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
         return;
       }
 
-      // One serialized restore: FGS nudge + connect if needed + backfill path.
-      // Retries cover stale GATT after swipe-kill without overlapping scans.
+      // One serialized restore path (bind is separate via CgmSdk.bind).
+      // Controlled backoff — never blocks UI beyond this awaited single-flight.
       Object? lastError;
-      for (var attempt = 1; attempt <= 3; attempt++) {
+      const delaysMs = <int>[500, 1500, 3500];
+      for (var attempt = 1; attempt <= delaysMs.length; attempt++) {
         try {
           await CgmSdk.syncBluetoothAdapterState();
-          if (!bluetoothAdapterOn) break;
+          if (!bluetoothAdapterOn) {
+            debugPrint('[BLE] restore aborted: adapter off');
+            break;
+          }
+          debugPrint(
+            '[BLE] restore attempt $attempt/${delaysMs.length} '
+            '→ restoreSensorLink (exact registered identity)',
+          );
           await CgmSdk.restoreSensorLink();
+          // Seed UI from SDK (broadcast may have missed connected while
+          // connecting=true briefly, or streams attached late).
+          if (CgmSdk.isDeviceLinked) {
+            _applySdkConnection(CgmSdk.currentConnectionState);
+          }
           if (CgmSdk.isDeviceLinked || isSdkBleLinked) {
+            debugPrint(
+              '[BLE] restore ok attempt=$attempt '
+              'sdkLinked=${CgmSdk.isDeviceLinked} uiLinked=$isSdkBleLinked '
+              'uiConn=$connection',
+            );
             lastError = null;
             break;
           }
+          lastError = 'not linked after restoreSensorLink';
+          debugPrint('[BLE] restore attempt $attempt: still not linked');
         } catch (e) {
           lastError = e;
-          debugPrint(
-            '[BLE] restore attempt $attempt/3 failed: $e',
-          );
+          debugPrint('[BLE] restore attempt $attempt/${delaysMs.length} failed: $e');
         }
-        if (attempt < 3) {
-          await Future<void>.delayed(Duration(milliseconds: 400 * attempt));
+        if (attempt < delaysMs.length) {
+          await Future<void>.delayed(
+            Duration(milliseconds: delaysMs[attempt - 1]),
+          );
         }
       }
       if (lastError != null) {
-        debugPrint('[BLE] ensureBleBackgroundCollection: $lastError');
+        debugPrint(
+          '[BLE] ensureBleBackgroundCollection ended without link: $lastError '
+          '(runner backoff continues in background)',
+        );
       }
 
       wear = await CgmSdk.currentWear() ?? wear;
@@ -438,6 +463,134 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
         preferEmbedded: true,
       );
 
+  /// Rewrite Circle Media `sensor_cooldown.json` from the current session
+  /// (login **or** new sensor activate — must not keep a stale old timer).
+  Future<void> _persistSensorCooldownFromSession(
+    Map<String, dynamic>? session,
+  ) async {
+    if (session == null) {
+      await SensorCooldownStore.instance.clear(accountId: _warmupAccountId);
+      return;
+    }
+    final status = '${session['status'] ?? ''}'.toLowerCase();
+    final rem = SensorSessionStore.remaining(session);
+    final inCooldown = status == 'warming_up' && rem > Duration.zero;
+    await SensorCooldownStore.instance.save(
+      accountId: _warmupAccountId,
+      sensorSession: session,
+      sensorCooldown: {
+        'inCooldown': inCooldown,
+        'status': session['status'],
+        'sensorId': session['sensorId'] ?? session['sensor_id'],
+        'activatedAt':
+            session['activatedAt'] ?? session['activated_at'] ?? session['startedAt'],
+        'warmupEndsAt':
+            session['warmupEndsAt'] ?? session['warmup_ends_at'],
+        'remainingSeconds': rem.inSeconds,
+      },
+    );
+    debugPrint(
+      '[Cooldown] local file updated inCooldown=$inCooldown '
+      'ends=${session['warmupEndsAt'] ?? session['warmup_ends_at']}',
+    );
+  }
+
+  /// Apply `sensorSession` / `sensorCooldown` from login (or social) auth payload,
+  /// persist under Circle Media/Data for offline cooldown routing.
+  @override
+  Future<void> applyAuthSensorCooldown(Map<String, dynamic> authRes) async {
+    final cooldown = authRes['sensorCooldown'] is Map
+        ? Map<String, dynamic>.from(authRes['sensorCooldown'] as Map)
+        : null;
+    final session = authRes['sensorSession'] is Map
+        ? Map<String, dynamic>.from(authRes['sensorSession'] as Map)
+        : null;
+
+    await SensorCooldownStore.instance.save(
+      accountId: _warmupAccountId,
+      sensorCooldown: cooldown,
+      sensorSession: session,
+    );
+
+    // Wall-clock warmupEndsAt only — ignore a stale API/local inCooldown flag.
+    final inCooldown = SensorCooldownStore.isInCooldown({
+      'sensorCooldown': cooldown,
+      'sensorSession': session,
+      'savedAt': DateTime.now().toUtc().toIso8601String(),
+    });
+
+    if (session != null &&
+        '${session['status'] ?? ''}'.toLowerCase() == 'warming_up' &&
+        inCooldown) {
+      // Already linked a sensor — skip device onboarding gate.
+      await _clearDeviceSetupSkipped();
+      await applyEmbeddedSensorSession(session);
+      await _restoreWarmupDeadline(scheduleNotification: true);
+      debugPrint(
+        '[Auth] login sensorCooldown inCooldown=true ends=${session['warmupEndsAt']}',
+      );
+      return;
+    }
+
+    if (inCooldown) {
+      final synth = SensorCooldownStore.sessionFromPayload({
+        'sensorCooldown': cooldown,
+        'sensorSession': session,
+      });
+      if (synth != null) {
+        await _clearDeviceSetupSkipped();
+        await applyEmbeddedSensorSession(synth);
+        await _restoreWarmupDeadline(scheduleNotification: true);
+        debugPrint('[Auth] login sensorCooldown synth session applied');
+        return;
+      }
+    }
+
+    // No active cooldown — clear stale local timer so Home can open.
+    if (session != null &&
+        '${session['status'] ?? ''}'.toLowerCase() == 'active') {
+      await applyEmbeddedSensorSession(session);
+    } else {
+      activeSensorSession = null;
+      final prefs = await SharedPreferences.getInstance();
+      await _clearWarmupPrefs(prefs, cancelNotification: false);
+      _cachedWarmupEndsAt = null;
+    }
+  }
+
+  /// Cold start / offline: restore cooldown from Circle Media/Data file.
+  @override
+  Future<void> restoreLocalSensorCooldown() async {
+    final payload = await SensorCooldownStore.instance.load(
+      accountId: _warmupAccountId,
+    );
+    if (payload == null) return;
+
+    if (SensorCooldownStore.isInCooldown(payload)) {
+      final session = SensorCooldownStore.sessionFromPayload(payload);
+      if (session != null) {
+        await _clearDeviceSetupSkipped();
+        await applyEmbeddedSensorSession(session);
+        await _restoreWarmupDeadline(scheduleNotification: false);
+        debugPrint(
+          '[Auth] offline cooldown restored ends=${session['warmupEndsAt']}',
+        );
+      }
+      return;
+    }
+
+    // 2h already passed while offline — drop cooldown, allow dashboard.
+    await SensorCooldownStore.instance.clear(accountId: _warmupAccountId);
+    if ('${activeSensorSession?['status'] ?? ''}'.toLowerCase() ==
+        'warming_up') {
+      activeSensorSession = null;
+      final prefs = await SharedPreferences.getInstance();
+      await _clearWarmupPrefs(prefs, cancelNotification: true);
+      _cachedWarmupEndsAt = null;
+    }
+    debugPrint('[Auth] offline cooldown expired — Home unlocked');
+  }
+
   Future<void> _syncSensorSession({
     Map<String, dynamic>? fromStart,
     bool preferEmbedded = false,
@@ -450,37 +603,72 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       session = Map<String, dynamic>.from(fromStart!['session'] as Map);
       serverConfirmed = true;
     } else {
-      // Always verify against sensor_sessions table when online.
-      try {
-        session = await api.getSensorSession();
-        serverConfirmed = true;
-      } on ApiException catch (e) {
-        debugPrint('[Warmup] getSensorSession offline/error: $e');
-        // Network failure only — embedded payload, then local cache.
-        if (fromStart?['session'] is Map) {
-          session = Map<String, dynamic>.from(fromStart!['session'] as Map);
+      // Disabled: do not hit GET api/sensor/session from Flutter.
+      // Use embedded payload (e.g. home dashboard) or local cache only.
+      // try {
+      //   session = await api.getSensorSession();
+      //   serverConfirmed = true;
+      // } on ApiException catch (e) {
+      //   debugPrint('[Warmup] getSensorSession offline/error: $e');
+      //   if (fromStart?['session'] is Map) {
+      //     session = Map<String, dynamic>.from(fromStart!['session'] as Map);
+      //   } else {
+      //     session = await SensorSessionStore.load(accountId: _warmupAccountId);
+      //   }
+      //   serverConfirmed = false;
+      // }
+      if (fromStart?['session'] is Map) {
+        session = Map<String, dynamic>.from(fromStart!['session'] as Map);
+      } else {
+        // Without Sensors/active + sensor/session, never revive a stale
+        // warming_up cache for an account that has no sensor. Only keep a
+        // local session when THIS account still has an in-progress prefs timer.
+        final prefs = await SharedPreferences.getInstance();
+        final rawEnd = prefs.getString(AppControllerBase._warmupEndsKey);
+        final end = DateTime.tryParse(rawEnd ?? '')?.toLocal();
+        final account =
+            (prefs.getString(AppControllerBase._warmupAccountKey) ?? '')
+                .trim()
+                .toLowerCase();
+        final prefsWarming = _warmupAccountId.isNotEmpty &&
+            account == _warmupAccountId &&
+            end != null &&
+            DateTime.now().isBefore(end);
+        if (prefsWarming) {
+          session =
+              await SensorSessionStore.load(accountId: _warmupAccountId);
+          session ??= {
+            'status': 'warming_up',
+            'warmupEndsAt': end!.toUtc().toIso8601String(),
+            'remainingSeconds': end.difference(DateTime.now()).inSeconds,
+          };
         } else {
-          session = await SensorSessionStore.load(accountId: _warmupAccountId);
+          session = null;
+          await SensorSessionStore.clear();
+          await _clearWarmupPrefs(prefs, cancelNotification: true);
+          _cachedWarmupEndsAt = null;
         }
-        serverConfirmed = false;
       }
+      serverConfirmed = false;
     }
 
     if (session == null) {
       activeSensorSession = null;
-      if (serverConfirmed) {
-        await SensorSessionStore.clear();
-        final prefs = await SharedPreferences.getInstance();
-        await _clearWarmupPrefs(prefs, cancelNotification: true);
-        _cachedWarmupEndsAt = null;
-        _bumpTelemetry();
-        notifyListeners();
-      }
+      // API disabled: still wipe local warm-up so no-sensor logins leave the timer.
+      await SensorSessionStore.clear();
+      await _persistSensorCooldownFromSession(null);
+      final prefs = await SharedPreferences.getInstance();
+      await _clearWarmupPrefs(prefs, cancelNotification: true);
+      _cachedWarmupEndsAt = null;
+      _bumpTelemetry();
+      notifyListeners();
       return;
     }
 
     activeSensorSession = session;
     await SensorSessionStore.save(session, accountId: _warmupAccountId);
+    // New sensor / dashboard / login — always refresh local cooldown file.
+    await _persistSensorCooldownFromSession(session);
 
     final status = '${session['status']}'.toLowerCase();
     // Countdown active only while DB says warming_up AND time remains.
@@ -540,65 +728,66 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   }
   Future<void> loadActiveDeviceAndSensor() async {
     try {
-      final Map<String, dynamic>? sensorData;
-      try {
-        sensorData = await api.getActiveSensor();
-      } on ApiException catch (e) {
-        // Offline / transient — keep last known session; do not wipe warm-up.
-        debugPrint('[Warmup] getActiveSensor failed: $e');
-        return;
-      }
-      if (sensorData != null && sensorData.isNotEmpty) {
-        activeSensor = sensorData;
-        final deviceId = sensorData['deviceId'];
-        final sensorId = sensorData['id'];
-        if (deviceId != null) {
-          final devIdInt = int.tryParse('$deviceId');
-          if (devIdInt != null) {
-            final sensorIdInt = int.tryParse('$sensorId');
-            if (sensorIdInt != null) {
-              _binding = BackendBinding(
-                deviceId: devIdInt,
-                sensorId: sensorIdInt,
-              );
-              await api.cacheBinding(deviceId: devIdInt, sensorId: sensorIdInt);
-            }
-            // Load CGMDevices before session sync so knownBleSkipsWarmup works.
-            activeDevice = await api.getDevice(devIdInt);
-          }
-        }
-        await _syncSensorSession(fromStart: sensorData);
-        // After device/sensor hydrate: drop false 2h countdown for aged /
-        // already-registered BLE sensors.
-        if (pastWarmupBySensorAge ||
-            _sessionAlreadyActive ||
-            knownBleSkipsWarmup) {
-          await _clearStaleWarmupPrefsIfPastAge();
-          final prefs = await SharedPreferences.getInstance();
-          await _clearWarmupPrefs(prefs, cancelNotification: true);
-          _cachedWarmupEndsAt = null;
-          if (knownBleSkipsWarmup &&
-              '${activeSensorSession?['status']}'.toLowerCase() ==
-                  'warming_up') {
-            unawaited(_promoteKnownBleSession(activeSensorSession));
-          }
-        } else if (activeSensorSession == null) {
-          // No sensor_sessions row — do not invent warm-up from Sensors.ActivatedAt.
-          await _persistWarmupDeadline(null, forceClear: true);
-        }
-      } else {
-        // Sensors/active 404 — no live sensor; clear stale local warm-up.
-        activeSensor = null;
-        activeSensorSession = null;
-        await SensorSessionStore.clear();
-        await _persistWarmupDeadline(null, forceClear: true);
-        final devices = await api.getDevices();
-        if (devices.isNotEmpty) {
-          activeDevice = devices.first as Map<String, dynamic>;
-        }
-      }
+      // Disabled: do not hit GET api/Sensors/active from Flutter.
+      // Keep last known local activeSensor / binding; do not wipe warm-up.
+      // Session still syncs from local store / embedded dashboard payload.
+      await _syncSensorSession();
       notifyListeners();
       _bumpTelemetry();
+      return;
+      // final Map<String, dynamic>? sensorData;
+      // try {
+      //   sensorData = await api.getActiveSensor();
+      // } on ApiException catch (e) {
+      //   debugPrint('[Warmup] getActiveSensor failed: $e');
+      //   return;
+      // }
+      // if (sensorData != null && sensorData.isNotEmpty) {
+      //   activeSensor = sensorData;
+      //   final deviceId = sensorData['deviceId'];
+      //   final sensorId = sensorData['id'];
+      //   if (deviceId != null) {
+      //     final devIdInt = int.tryParse('$deviceId');
+      //     if (devIdInt != null) {
+      //       final sensorIdInt = int.tryParse('$sensorId');
+      //       if (sensorIdInt != null) {
+      //         _binding = BackendBinding(
+      //           deviceId: devIdInt,
+      //           sensorId: sensorIdInt,
+      //         );
+      //         await api.cacheBinding(deviceId: devIdInt, sensorId: sensorIdInt);
+      //       }
+      //       activeDevice = await api.getDevice(devIdInt);
+      //     }
+      //   }
+      //   await _syncSensorSession(fromStart: sensorData);
+      //   if (pastWarmupBySensorAge ||
+      //       _sessionAlreadyActive ||
+      //       knownBleSkipsWarmup) {
+      //     await _clearStaleWarmupPrefsIfPastAge();
+      //     final prefs = await SharedPreferences.getInstance();
+      //     await _clearWarmupPrefs(prefs, cancelNotification: true);
+      //     _cachedWarmupEndsAt = null;
+      //     if (knownBleSkipsWarmup &&
+      //         '${activeSensorSession?['status']}'.toLowerCase() ==
+      //             'warming_up') {
+      //       unawaited(_promoteKnownBleSession(activeSensorSession));
+      //     }
+      //   } else if (activeSensorSession == null) {
+      //     await _persistWarmupDeadline(null, forceClear: true);
+      //   }
+      // } else {
+      //   activeSensor = null;
+      //   activeSensorSession = null;
+      //   await SensorSessionStore.clear();
+      //   await _persistWarmupDeadline(null, forceClear: true);
+      //   final devices = await api.getDevices();
+      //   if (devices.isNotEmpty) {
+      //     activeDevice = devices.first as Map<String, dynamic>;
+      //   }
+      // }
+      // notifyListeners();
+      // _bumpTelemetry();
     } catch (_) {}
   }
   Future<void> onAppResumed() async {
@@ -666,6 +855,9 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       };
       activeSensorSession = ready;
       await SensorSessionStore.save(ready, accountId: _warmupAccountId);
+      await _persistSensorCooldownFromSession(ready);
+    } else {
+      await _persistSensorCooldownFromSession(null);
     }
     await _clearWarmupPrefs(prefs, cancelNotification: false);
     await _notifySensorReadyIfNeeded(prefs);
@@ -859,6 +1051,10 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
           const AlgoParams(tempCoef1: 2.8632, tempCoef2: -0.04);
       final transmitterSn = qr.transmitterSn ?? qr.deviceId;
       final sensorSn = qr.sensorSn ?? qr.deviceId;
+      debugPrint(
+        '[QR BIND] parsed deviceId=${qr.deviceId} form=${qr.form} '
+        'tx=$transmitterSn sensor=$sensorSn — waiting for BLE CONNECT YES/NO',
+      );
       try {
         wear = await CgmSdk.bind(
           deviceId: qr.deviceId,
@@ -875,6 +1071,7 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
                 form: qr.form,
                 bluetoothName: check.bluetoothAddr,
                 batteryMv: check.batteryMv,
+                accountId: _warmupAccountId,
               );
               return BeforeActivateResult.proceed(wearId: _binding!.sensorId);
             } catch (e) {
@@ -882,7 +1079,15 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
             }
           },
         );
+        debugPrint(
+          '[QR BIND] CONNECTED: YES deviceId=${qr.deviceId} '
+          'wearId=${wear?.wearId}',
+        );
       } catch (e) {
+        debugPrint(
+          '[QR BIND] CONNECTED: NO deviceId=${qr.deviceId} '
+          'exact issue: $e',
+        );
         // Never cloud-activate after a real BLE reject (low voltage / connect).
         // Debug simulator fallback is only for non-BLE failures.
         if (e is CgmSdkException &&
@@ -899,18 +1104,38 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
           form: qr.form,
           bluetoothName: qr.deviceId,
           batteryMv: 3000,
+          accountId: _warmupAccountId,
         );
       }
       if (_binding?.session != null) {
+        // New sensor activate → rewrite sensor_cooldown.json with new warmupEndsAt.
         await _syncSensorSession(fromStart: {
           'session': _binding!.session,
         });
+      }
+      // New first-wear cooldown: drop any prior local reading / upload queue so
+      // pre-calibration BLE noise cannot land in Media/Data or the DB.
+      final newStatus =
+          '${_binding?.session?['status'] ?? activeSensorSession?['status'] ?? ''}'
+              .toLowerCase();
+      if (newStatus == 'warming_up') {
+        latest = null;
+        history = [];
+        lastLiveAt = null;
+        _clearHomeDisplayed();
+        await _clearPersistedHomeLastReading();
+        await _clearUploadQueue();
+        debugPrint(
+          '[Warmup] cleared local glucose + upload queue for cooldown sensor',
+        );
       }
       await loadActiveDeviceAndSensor();
       await refreshHistory();
       await _clearDeviceSetupSkipped();
       await ensureBleBackgroundCollection();
+      // Route to cooldown page if new session is warming_up.
       _bumpSession();
+      _bumpTelemetry();
     });
   }
   Future<void> disconnectSensor() async {
@@ -956,7 +1181,7 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   }
   Future<void> permanentlyUnpairSensor({
     required String confirmPhrase,
-    required String code,
+    String code = '',
     required bool acknowledgeCannotRepair,
     required bool acknowledgeLifeLost,
     required bool acknowledgeMonitoringStops,

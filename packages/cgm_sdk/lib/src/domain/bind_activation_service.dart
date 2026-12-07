@@ -111,6 +111,31 @@ class BindActivationService {
       DevLog.instance.add('ble', 'Connection failed, no access 3 gate');
       return const ActivationOutcome.connectionFailed();
     }
+    // Near-miss (QR E7 / BLE E4): persist the advertising identity so reconnect works.
+    final resolvedRaw = ble.lastResolvedDeviceId;
+    final resolvedAddr = () {
+      if (resolvedRaw == null || resolvedRaw.isEmpty) return bluetoothAddr;
+      final hex = resolvedRaw.replaceAll(':', '').toUpperCase();
+      if (hex.length != 12) return bluetoothAddr;
+      return [
+        hex.substring(0, 2),
+        hex.substring(2, 4),
+        hex.substring(4, 6),
+        hex.substring(6, 8),
+        hex.substring(8, 10),
+        hex.substring(10, 12),
+      ].join(':');
+    }();
+    final resolvedSn = resolvedRaw == null || resolvedRaw.isEmpty
+        ? transmitterSn
+        : resolvedRaw.replaceAll(':', '').toUpperCase();
+    if (resolvedAddr.toUpperCase() != bluetoothAddr.toUpperCase()) {
+      DevLog.instance.add(
+        'ble',
+        'Resolved BLE identity $resolvedAddr (QR asked $bluetoothAddr) — '
+        'using BLE id for wear/backend',
+      );
+    }
     DevLog.instance.add(
       'ble',
       'Connection successful, start reading device status',
@@ -159,10 +184,10 @@ class BindActivationService {
         final r = await h.beforeActivate(
           BindCheck(
             transmitterId: transmitterId,
-            transmitterSn: transmitterSn,
+            transmitterSn: resolvedSn,
             sensorId: sensorId,
-            sensorSn: sensorSn,
-            bluetoothAddr: bluetoothAddr,
+            sensorSn: resolvedSn,
+            bluetoothAddr: resolvedAddr,
             batteryMv: mv,
             inUse: inUse,
             at: at,
@@ -183,10 +208,10 @@ class BindActivationService {
         accountId: accountId,
         wearId: remoteWearId,
         transmitterId: transmitterId,
-        transmitterSn: transmitterSn,
+        transmitterSn: resolvedSn,
         sensorId: sensorId,
-        sensorSn: sensorSn,
-        bluetoothAddr: bluetoothAddr,
+        sensorSn: resolvedSn,
+        bluetoothAddr: resolvedAddr,
         deviceForm: form.name,
         instanceForm: instanceForm,
         expireDate: expireDate,
@@ -209,7 +234,7 @@ class BindActivationService {
         );
       }
       // Save the Bluetooth address for automatically connecting devices to get the real current
-      await algoParamStore?.saveBluetoothAddr(bluetoothAddr);
+      await algoParamStore?.saveBluetoothAddr(resolvedAddr);
 
       DevLog.instance.add(
         'ble',
