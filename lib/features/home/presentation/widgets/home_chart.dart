@@ -36,7 +36,6 @@ class HomeChart extends StatefulWidget {
     required this.high,
     required this.mmol,
     required this.connected,
-    required this.onConnect,
     required this.api,
     this.bleLive = false,
     this.warming = false,
@@ -53,7 +52,6 @@ class HomeChart extends StatefulWidget {
   final bool warming;
   /// Sensor session start — used with history age to unlock chart tabs.
   final DateTime? sensorActiveSince;
-  final VoidCallback onConnect;
   final dynamic api;
 
   @override
@@ -867,19 +865,16 @@ class HomeChartState extends State<HomeChart>
                         },
                       )
                     : (!widget.connected && !_barMode)
-                    ? GestureDetector(
-                        onTap: widget.onConnect,
-                        child: const Center(
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 24),
-                            child: Text(
-                              'Device is not connected. Connect your device to see live glucose readings.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: AppColors.danger,
-                                fontWeight: FontWeight.w700,
-                                height: 1.35,
-                              ),
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 24),
+                          child: Text(
+                            'Waiting for sensor link… Reconnecting automatically.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: AppColors.textSecondary,
+                              fontWeight: FontWeight.w700,
+                              height: 1.35,
                             ),
                           ),
                         ),
@@ -921,7 +916,7 @@ class HomeChartState extends State<HomeChart>
                                     ? (_loadingServer
                                         ? 'Loading today\'s readings...'
                                         : 'No saved readings in this time range yet.')
-                                    : 'Device is not connected. Connect your device to see live glucose readings.')
+                                    : 'Waiting for sensor link… Reconnecting automatically.')
                                 : _barMode
                                 ? (_loadingServer
                                     ? 'Loading today\'s readings...'

@@ -45,6 +45,7 @@ class ApiRoutes {
   static String get sensorActivate => Endpoints.sensorActivate.path;
   static String get sensorSession => Endpoints.sensorSession.path;
   static String get sensorReady => Endpoints.sensorReady.path;
+  static String get sensorUnpairOtp => Endpoints.sensorUnpairOtp.path;
   static String get sensorUnpair => Endpoints.sensorUnpair.path;
 
   // Glucose

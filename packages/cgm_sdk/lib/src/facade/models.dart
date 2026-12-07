@@ -3,6 +3,8 @@
 library;
 
 import 'package:cgm_sdk/src/algorithm/algorithm_gateway.dart' show AlgoTuning;
+import 'package:cgm_sdk/src/domain/device_scan_result.dart'
+    show bleNameFromDeviceId, macFromDeviceId;
 
 int? _ms(DateTime? t) => t?.toUtc().millisecondsSinceEpoch;
 
@@ -194,11 +196,23 @@ class QrInfo {
   final String form;
   final AlgoParams? calibration;
   final DateTime? expireDate;
+
+  /// QR field 1 (`sendSn`) — transmitter identification.
   final String? transmitterSn;
+
+  /// QR field 3 (`receiveSn`) — sensor identification.
   final String? sensorSn;
+
+  /// QR field 2 reconstructed broadcast name (`CGM-{deviceId}`).
+  String get deviceName => bleNameFromDeviceId(deviceId);
+
+  /// Android-style MAC derived from [deviceId] (`E2:78:CF:00:FD:3B`).
+  String? get macAddress => macFromDeviceId(deviceId);
 
   Map<String, Object?> toMap() => {
     'deviceId': deviceId,
+    'deviceName': deviceName,
+    'macAddress': macAddress,
     'form': form,
     'calibration': calibration?.toMap(),
     'expireDate': _ms(expireDate),

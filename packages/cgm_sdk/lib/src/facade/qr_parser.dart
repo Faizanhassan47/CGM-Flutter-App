@@ -42,6 +42,8 @@ QrInfo parseQrCode(String qr) {
       'Calibration slope/intercept not a number',
     );
   }
+  // Active QR fields: sendSn, deviceName, receiveSn, slope, intercept.
+  // Deprecated (ignored): l3,l4,l5,g3,g4,g5 — still present for older labels.
   return QrInfo(
     deviceId: id,
     form: 'full',

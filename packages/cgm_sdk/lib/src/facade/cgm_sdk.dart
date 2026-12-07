@@ -104,6 +104,8 @@ class CgmSdk {
             ? RealCgmBleGate(
                 savePeripheralId: c.algoStore.savePeripheralId,
                 readPeripheralId: c.algoStore.readPeripheralId,
+                clearPeripheralId: c.algoStore.clearPeripheralId,
+                saveBluetoothAddr: c.algoStore.saveBluetoothAddr,
                 readGlsLastSequence: c.algoStore.readGlsLastSequence,
                 saveGlsLastSequence: c.algoStore.saveGlsLastSequence,
               )
@@ -343,6 +345,9 @@ class CgmSdk {
     await c.exclusive(c.connectNow);
   }
 
+  /// True when the live collector is attached (GATT + notifies active).
+  static bool get isDeviceLinked => _c?.runner.isDeviceLinked ?? false;
+
   /// Keep BLE collection + Android foreground service running while the app is
   /// backgrounded or the screen is off. Safe no-op when nothing is worn.
   /// Call on app pause / resume and after cold start once a wear session exists.
@@ -359,6 +364,27 @@ class CgmSdk {
     } catch (e) {
       c.log('ensureCollectionRunning: $e');
     }
+  }
+
+  /// Reopen / lifecycle restore: cancel reconnect backoff and run collection
+  /// start (GATT + notifies + 0xD3 backfill). Prefer this over a separate
+  /// [connect] call so lifecycle / BtGuard / Home share one serialized path.
+  static Future<void> restoreSensorLink() async {
+    final c = _c;
+    if (c == null) return;
+    if (await c.wearRepo.currentWearSnapshot() == null) return;
+    c.checkAdapterOn();
+    await c.exclusive(() async {
+      c.log('restoreSensorLink');
+      c.connecting = true;
+      c.refreshConnection();
+      try {
+        await c.runner.nudgeNow();
+      } finally {
+        c.connecting = false;
+        c.refreshConnection();
+      }
+    });
   }
 
   /// True when the phone Bluetooth adapter is on (or unknown/not mobile).
@@ -744,14 +770,31 @@ class _Core {
     }
   }
 
-  /// bind / resume / connect / unbind mutually exclusive, overlap E_BUSY。
+  /// Serializes bind / resume / connect / unbind.
+  /// Overlapping callers wait in line (no E_BUSY) so lifecycle + BtGuard
+  /// reconnects do not race and leave the sensor stuck mid-reconnect.
+  Future<void>? _exclusiveTail;
+
   Future<T> exclusive<T>(Future<T> Function() op) async {
-    if (busy) throw CgmSdkException(CgmErrorCode.busy);
+    final previous = _exclusiveTail;
+    final gate = Completer<void>();
+    _exclusiveTail = gate.future;
+    if (previous != null) {
+      try {
+        await previous;
+      } catch (_) {
+        // Prior op failed — still run this one.
+      }
+    }
     busy = true;
     try {
       return await op();
     } finally {
       busy = false;
+      if (!gate.isCompleted) gate.complete();
+      if (identical(_exclusiveTail, gate.future)) {
+        _exclusiveTail = null;
+      }
     }
   }
 
@@ -886,6 +929,14 @@ class _Core {
               caseSensitive: false,
             ).firstMatch(upper)!.group(0)!.toUpperCase();
           }
+
+          debugPrint(
+            '[CGM SCAN] adv="$adv" plat="${r.device.platformName}" '
+            'remoteId=$id rssi=${r.rssi} connectable='
+            '${r.advertisementData.connectable} '
+            'svc=${r.advertisementData.serviceUuids.map((u) => u.str).toList()} '
+            '→ deviceId=$devId',
+          );
 
           ctrl.add(
             ScanDevice(

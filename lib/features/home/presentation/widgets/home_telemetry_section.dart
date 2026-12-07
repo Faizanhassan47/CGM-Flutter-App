@@ -1,6 +1,3 @@
-import 'dart:async';
-
-import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
@@ -34,14 +31,14 @@ class HomeTelemetrySection extends StatelessWidget {
       return ValueListenableBuilder<int>(
         valueListenable: controller.telemetryRevision,
         builder: (context, _, __) {
+          final link = controller.bleConnectionStatus;
+          // GATT Connected alone is not "live" — need a recent glucose packet.
           final isBleLive =
-              controller.connection == CgmConnectionState.connected;
+              link.isLive && controller.hasFreshLiveGlucose;
           final hasPaired = controller.hasPairedSensor;
           final showDisconnectError = controller.showSensorDisconnectedError;
-          final isConnected = isBleLive ||
-              (hasPaired &&
-                  controller.connection != CgmConnectionState.scanning &&
-                  !showDisconnectError);
+          // Soft-connected: live BLE or paired + reconnecting (keep last reading).
+          final isConnected = link.isSoftLink || controller.isLiveGlucoseStale;
 
           final sample = GlucoseStatistics.latestUsable(
             displayed: controller.homeDisplayedLatest,
@@ -87,9 +84,6 @@ class HomeTelemetrySection extends StatelessWidget {
                   warming: false,
                   sensorActiveSince: controller.wear?.activatedAt,
                   api: controller.api,
-                  onConnect: () => unawaited(
-                    openHomeDeviceConnection(context, controller),
-                  ),
                 ),
               ),
               const SizedBox(height: 14),

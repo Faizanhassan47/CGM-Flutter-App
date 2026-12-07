@@ -2,6 +2,9 @@ import '../api_endpoint.dart';
 import '../endpoints.dart';
 
 /// APIs used by Family circle.
+///
+/// Creating a circle (`familyCreate`) emails the owner's invite / referral code
+/// via `mail/templates/family-code.html`.
 abstract final class FamilyApis {
   FamilyApis._();
 

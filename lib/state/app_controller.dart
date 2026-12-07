@@ -9,7 +9,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/constants/app_config.dart';
 import '../core/utils/app_error_report.dart';
+import '../core/utils/ble_connection_status.dart';
 import '../core/utils/device_time.dart';
+import '../api/axios_instance.dart';
 import '../services/api_service.dart';
 import '../features/auth/data/google_auth_service.dart';
 import '../services/notification_service.dart';
@@ -55,8 +57,27 @@ abstract class AppControllerBase extends ChangeNotifier {
   /// Keeps MainShell off the glucose notify path.
   final ValueNotifier<int> busyRevision = ValueNotifier(0);
 
-  void _bumpSession() => sessionRevision.value++;
+  void _bumpSession() {
+    sessionRevision.value++;
+    _syncWarmupNetworkLock();
+  }
+
   void _bumpTelemetry() => telemetryRevision.value++;
+
+  /// During [SensorWarmupScreen]: block all APIs except Auth login/signup/logout.
+  /// Enforced once in [AxiosInstance] for every HTTP call.
+  void _syncWarmupNetworkLock() {
+    final lock = authenticated && needsSensorWarmup;
+    if (AxiosInstance.warmupNetworkLock == lock) return;
+    AxiosInstance.warmupNetworkLock = lock;
+    if (lock) {
+      _stopFamilyAlertPolling();
+      unawaited(RealtimeHubService.instance.disconnect());
+      debugPrint('[Warmup] network lock ON (auth/logout only)');
+    } else {
+      debugPrint('[Warmup] network lock OFF');
+    }
+  }
   void _bumpBusy() => busyRevision.value++;
 
   bool loading = true;
@@ -82,11 +103,54 @@ abstract class AppControllerBase extends ChangeNotifier {
 
   /// True when this account has a paired wear/device (even if BLE is catching up).
   bool get hasPairedSensor =>
-      wear != null || _binding != null || activeDevice != null;
+      wear != null ||
+      _binding != null ||
+      activeDevice != null ||
+      activeSensor != null ||
+      activeSensorSession != null;
 
-  /// BLE is live right now.
+  /// BLE is live right now (UI may still hold Connected briefly — prefer
+  /// [isSdkBleLinked] when deciding whether to auto-reconnect).
   bool get isBleConnected =>
       connection == CgmConnectionState.connected;
+
+  /// True GATT link from the SDK (ignores soft Connected / Reconnecting hold).
+  bool get isSdkBleLinked =>
+      _sdkConnection == CgmConnectionState.connected;
+
+  /// A live 0xB0 / instant sample arrived within [_liveFreshWindow].
+  /// GATT can stay "connected" while the sensor stops sending readings.
+  bool get hasFreshLiveGlucose {
+    final at = lastLiveAt;
+    if (at == null) return false;
+    return DateTime.now().difference(at) <= _liveFreshWindow;
+  }
+
+  /// GATT up but no fresh live glucose — Home must not say "Connected · live".
+  /// Uses [lastLiveAt], or the Home card age when no live packet landed yet.
+  bool get isLiveGlucoseStale {
+    if (!hasPairedSensor || !isSdkBleLinked || hasFreshLiveGlucose) {
+      return false;
+    }
+    final liveAt = lastLiveAt;
+    if (liveAt != null) {
+      return DateTime.now().difference(liveAt) > _liveFreshWindow;
+    }
+    final shown = homeDisplayedLatest?.measuredAt;
+    if (shown == null) return false;
+    return DateTime.now().difference(shown.toLocal()).abs() > _liveFreshWindow;
+  }
+
+  /// Soft link: live BLE or mid-reconnect after background/reopen.
+  bool get isBleReconnecting =>
+      connection == CgmConnectionState.reconnecting ||
+      connection == CgmConnectionState.connecting;
+
+  /// Shared Connected / Reconnecting / Disconnected for Profile + Sensor Management.
+  BleConnectionStatus get bleConnectionStatus => BleConnectionStatus.from(
+        connection: connection,
+        hasPairedSensor: hasPairedSensor,
+      );
 
   /// Phone Bluetooth adapter (Connection Guard). False when user disabled BT.
   bool bluetoothAdapterOn = true;
@@ -95,9 +159,10 @@ abstract class AppControllerBase extends ChangeNotifier {
   bool get isBluetoothMonitoringInterrupted =>
       BluetoothConnectionGuard.instance.isMonitoringInterrupted;
 
-  /// Show the red "not connected" error only when there is no paired sensor.
-  /// Reconnecting after reopen must not clear the last reading or scare the user.
-  bool get showSensorDisconnectedError => !hasPairedSensor;
+  /// Hard "Device is not connected" only when nothing is paired and we are
+  /// not mid-reconnect. Reopen / background restore must show Reconnecting.
+  bool get showSensorDisconnectedError =>
+      !hasPairedSensor && !isBleReconnecting;
 
   DeviceStatus? deviceStatus;
   WearInfo? wear;
@@ -783,6 +848,8 @@ abstract class AppControllerBase extends ChangeNotifier {
   Future<void> _flushWellnessOfflineQueue();
   Future<void> _syncDeviceStateAfterAuth({required bool forceSetup});
   Future<void> checkWarmupFinished();
+  /// Local countdown done → leave warm-up UI without network (then unlock APIs).
+  Future<void> finishWarmupLocally();
   Future<T> withBusy<T>(Future<T> Function() action);
   Future<void> _run(Future<void> Function() action);
   void _clearHomeDisplayed();
@@ -939,8 +1006,10 @@ class AppController extends AppControllerBase
       }
       _attachSdkStreams();
       sdkReady = true;
-      // Hold Connected UI while BLE re-attaches after cold start / reopen.
-      if (wear != null && connection != CgmConnectionState.connected) {
+      // Hold Reconnecting UI while BLE re-attaches after cold start / reopen.
+      // Use full paired signal (binding/device/session), not wear alone —
+      // otherwise Home flashes "Device is not connected" before wear loads.
+      if (hasPairedSensor && connection != CgmConnectionState.connected) {
         connection = CgmConnectionState.reconnecting;
       }
       await restoreLastReadingForHome();
@@ -950,7 +1019,7 @@ class AppController extends AppControllerBase
       _bumpSession();
       _bumpTelemetry();
       // Pin Android FGS + BLE collection so readings continue after Home/leave app.
-      if (wear != null) {
+      if (hasPairedSensor) {
         unawaited(ensureBleBackgroundCollection());
       }
       unawaited(_startBluetoothConnectionGuard());
@@ -1024,6 +1093,19 @@ class AppController extends AppControllerBase
         'BtGuard.start',
         _startBluetoothConnectionGuard,
       );
+    }
+
+    _syncWarmupNetworkLock();
+    // Sensor warm-up screen: no Home/family/glucose APIs — Auth/logout only.
+    if (needsSensorWarmup) {
+      unawaitedIsolated(
+        'NotificationService.init',
+        () => NotificationService.instance.initialize(
+          apiService: api,
+          pushEnabled: pushNotifications,
+        ),
+      );
+      return;
     }
 
     unawaitedIsolated('Family.load', loadFamily);

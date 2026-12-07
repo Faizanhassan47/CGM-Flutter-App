@@ -10,6 +10,7 @@ export 'src/status/link_activity.dart';
 export 'src/storage/secure_storage.dart';
 export 'src/db/converters/converters.dart';
 export 'src/ble/ble_frame_codec.dart';
+export 'src/ble/ble_identity_debug.dart';
 export 'src/ble/ble_link_tuning.dart';
 export 'src/ble/cgm_command.dart';
 export 'src/ble/gls_protocol.dart';

@@ -1,6 +1,5 @@
 ﻿import 'dart:async';
 
-import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/material.dart';
 
 import '../../../core/theme/app_theme.dart';
@@ -20,8 +19,7 @@ class LinkedDeviceScreen extends StatelessWidget {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        final isConnected =
-            controller.connection == CgmConnectionState.connected;
+        final link = controller.bleConnectionStatus;
         final guard = SensorUnpairGuard.instance;
         final life = guard.getSensorRemainingLife(controller);
         final gate = guard.evaluate(controller);
@@ -72,19 +70,16 @@ class LinkedDeviceScreen extends StatelessWidget {
                 Row(
                   children: [
                     Icon(
-                      isConnected
-                          ? Icons.bluetooth_connected_rounded
-                          : Icons.bluetooth_disabled_rounded,
+                      link.icon,
                       size: 18,
-                      color: isConnected ? AppColors.success : AppColors.danger,
+                      color: link.color,
                     ),
                     const SizedBox(width: 6),
                     Text(
-                      isConnected ? 'Connected' : 'Disconnected',
+                      link.label,
                       style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color:
-                            isConnected ? AppColors.success : AppColors.danger,
+                        color: link.color,
                       ),
                     ),
                   ],
@@ -258,15 +253,17 @@ class LinkedDeviceScreen extends StatelessWidget {
   }
 
   Future<void> _advancedRemoval(BuildContext context) async {
-    final confirmed = await SensorUnpairGuard.instance.requestSensorUnpair(
+    // Warning → same screen: acknowledgements + type UNPAIR + email OTP.
+    final code = await SensorUnpairGuard.instance.requestSensorUnpair(
       context,
       controller,
     );
-    if (!confirmed || !context.mounted) return;
+    if (code == null || code.isEmpty || !context.mounted) return;
 
     try {
       await controller.permanentlyUnpairSensor(
         confirmPhrase: 'UNPAIR',
+        code: code,
         acknowledgeCannotRepair: true,
         acknowledgeLifeLost: true,
         acknowledgeMonitoringStops: true,

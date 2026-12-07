@@ -1,11 +1,11 @@
 ﻿import 'dart:async';
 
-import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/ble_connection_status.dart';
 import '../../../core/utils/ui_perf.dart';
 import '../../../state/app_controller.dart';
 import '../../../core/widgets/app_animations.dart';
@@ -78,8 +78,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Widget _buildBody(BuildContext context, {required bool liveTelemetry}) {
     final controller = widget.controller;
-    final isConnected = controller.connection == CgmConnectionState.connected;
-    final statusText = isConnected ? 'Connected' : 'Disconnected';
+    final link = controller.bleConnectionStatus;
+    final hasSoftLink = link.isSoftLink;
+    final statusText = link.label;
 
     // Dynamic Sensor & Device info
     final deviceModel =
@@ -204,13 +205,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           Row(
                             children: [
                               Icon(
-                                isConnected
-                                    ? Icons.sensors_rounded
-                                    : Icons.sensors_off_rounded,
+                                link.kind == BleLinkUiKind.disconnected
+                                    ? Icons.sensors_off_rounded
+                                    : Icons.sensors_rounded,
                                 size: 14,
-                                color: isConnected
-                                    ? AppTheme.successGreen
-                                    : AppTheme.darkPurple,
+                                color: link.color,
                               ),
                               const SizedBox(width: 4),
                               Text(
@@ -218,9 +217,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.w600,
-                                  color: isConnected
-                                      ? AppTheme.successGreen
-                                      : AppTheme.darkPurple,
+                                  color: link.color,
                                 ),
                               ),
                             ],
@@ -300,7 +297,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                               color: AppTheme.darkPurple,
                             ),
                           ),
-                          if (isConnected) ...[
+                          if (hasSoftLink) ...[
                             const SizedBox(height: 2),
                             Text(
                               '$remainingDays days left',
@@ -315,17 +312,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     ),
                     Text(
                       statusText,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w700,
-                        color: AppTheme.primaryPurple,
+                        color: link.color,
                       ),
                     ),
                   ],
                 ),
               ),
             ),
-            if (isConnected) ...[
+            if (hasSoftLink) ...[
               const SizedBox(height: 16),
               // Live BLE fields only — avoid rebuilding the whole profile on ticks.
               if (liveTelemetry)

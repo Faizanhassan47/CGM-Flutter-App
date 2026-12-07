@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../../api/axios_instance.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../features/home/data/sensor_session_store.dart';
 import '../../../state/app_controller.dart';
@@ -10,8 +11,8 @@ import 'sensor_warmup_card.dart';
 /// Full-screen warm-up gate after login / device setup.
 ///
 /// Shown only for **new** sensors (`sensor_sessions.status = warming_up`).
-/// Old / known BLE hardware skips this (see devices + sensor-sessions APIs)
-/// and goes straight to Home.
+/// Network lock: **only** `/api/Auth/*` (login / create account / logout).
+/// Countdown is local from [SensorSessionStore] — no sensor/session HTTP.
 class SensorWarmupScreen extends StatefulWidget {
   const SensorWarmupScreen({super.key, required this.controller});
 
@@ -22,25 +23,29 @@ class SensorWarmupScreen extends StatefulWidget {
 }
 
 class _SensorWarmupScreenState extends State<SensorWarmupScreen> {
-  Timer? _poll;
+  Timer? _localTick;
+  bool _loggingOut = false;
 
   AppController get c => widget.controller;
 
   @override
   void initState() {
     super.initState();
-    // Keep session clock fresh; when warm-up ends, root leaves this screen.
-    _poll = Timer.periodic(const Duration(seconds: 15), (_) {
-      unawaited(c.checkWarmupFinished());
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(c.loadActiveDeviceAndSensor());
+    // Auth-only (login / register / logout). No sensor or Home APIs.
+    AxiosInstance.warmupNetworkLock = true;
+    // Local clock only — when wall time passes, leave warm-up without HTTP.
+    _localTick = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!mounted) return;
+      final end = _endAt;
+      if (end != null && !DateTime.now().isBefore(end)) {
+        unawaited(c.finishWarmupLocally());
+      }
     });
   }
 
   @override
   void dispose() {
-    _poll?.cancel();
+    _localTick?.cancel();
     super.dispose();
   }
 
@@ -62,6 +67,16 @@ class _SensorWarmupScreenState extends State<SensorWarmupScreen> {
         c.sensorLifeStartedAt;
   }
 
+  Future<void> _logout() async {
+    if (_loggingOut) return;
+    setState(() => _loggingOut = true);
+    try {
+      await c.logout();
+    } finally {
+      if (mounted) setState(() => _loggingOut = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -78,20 +93,45 @@ class _SensorWarmupScreenState extends State<SensorWarmupScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text(
-                    'Sensor warm-up',
-                    style: TextStyle(
-                      fontSize: 28,
-                      fontWeight: FontWeight.w800,
-                      color: AppTheme.darkPurple,
-                      letterSpacing: -0.4,
-                    ),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Sensor warm-up',
+                          style: TextStyle(
+                            fontSize: 28,
+                            fontWeight: FontWeight.w800,
+                            color: AppTheme.darkPurple,
+                            letterSpacing: -0.4,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _loggingOut ? null : _logout,
+                        icon: _loggingOut
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.logout, size: 18),
+                        label: Text(_loggingOut ? 'Signing out…' : 'Log out'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: AppTheme.darkPurple,
+                          textStyle: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 14,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 8),
                   Text(
                     awaiting
                         ? 'Warm-up time is done. Waiting for the sensor to confirm it is ready…'
-                        : 'Your new sensor needs time to settle before live glucose is shown.',
+                        : 'Your new sensor needs time to settle before live glucose is shown. Only account login/logout works until warm-up ends.',
                     style: const TextStyle(
                       fontSize: 14,
                       height: 1.4,
@@ -107,14 +147,35 @@ class _SensorWarmupScreenState extends State<SensorWarmupScreen> {
                               endAt: end,
                               startedAt: _startedAt,
                               onFinished: () =>
-                                  unawaited(c.checkWarmupFinished()),
+                                  unawaited(c.finishWarmupLocally()),
                             )
                           : _AwaitingReadyCard(
                               sensorId: c.activeSensor?['sensorIdentifier']
                                       ?.toString() ??
                                   c.wear?.sensorSn ??
                                   c.wear?.deviceId,
+                              onLogout: _loggingOut ? null : _logout,
+                              loggingOut: _loggingOut,
                             ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: _loggingOut ? null : _logout,
+                    icon: const Icon(Icons.logout),
+                    label: Text(
+                      _loggingOut ? 'Signing out…' : 'Log out of this account',
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppTheme.darkPurple,
+                      side: BorderSide(
+                        color: AppColors.primaryBorder.withValues(alpha: 0.8),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      textStyle: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 15,
+                      ),
                     ),
                   ),
                 ],
@@ -128,9 +189,15 @@ class _SensorWarmupScreenState extends State<SensorWarmupScreen> {
 }
 
 class _AwaitingReadyCard extends StatelessWidget {
-  const _AwaitingReadyCard({this.sensorId});
+  const _AwaitingReadyCard({
+    this.sensorId,
+    this.onLogout,
+    this.loggingOut = false,
+  });
 
   final String? sensorId;
+  final VoidCallback? onLogout;
+  final bool loggingOut;
 
   @override
   Widget build(BuildContext context) {
@@ -164,7 +231,7 @@ class _AwaitingReadyCard extends StatelessWidget {
           Text(
             sensorId != null && sensorId!.trim().isNotEmpty
                 ? 'Finishing setup for $sensorId'
-                : 'Confirming sensor readiness with the server…',
+                : 'Confirming sensor readiness…',
             textAlign: TextAlign.center,
             style: const TextStyle(
               fontSize: 14,
@@ -173,6 +240,13 @@ class _AwaitingReadyCard extends StatelessWidget {
               color: AppColors.textSecondary,
             ),
           ),
+          if (onLogout != null) ...[
+            const SizedBox(height: 20),
+            TextButton(
+              onPressed: loggingOut ? null : onLogout,
+              child: Text(loggingOut ? 'Signing out…' : 'Log out instead'),
+            ),
+          ],
         ],
       ),
     );

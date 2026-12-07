@@ -219,6 +219,9 @@ class ApiService
   /// Fired whenever a new access JWT is saved (login / refresh).
   void Function(String accessToken)? onAccessTokenUpdated;
 
+  /// Warm-up network lock lives on [AxiosInstance.warmupNetworkLock] so every
+  /// request through the shared client is gated in one place.
+
   /// Headers for [Image.network] avatar loads against GET /api/Profile/picture.
   Map<String, String> get authImageHeaders => AxiosInstance.authHeaders;
 
@@ -318,6 +321,8 @@ class ApiService
       }
     } on ApiException {
       rethrow;
+    } on AxiosWarmupLockException catch (e) {
+      throw ApiException(e.message, statusCode: 423);
     } catch (e, stack) {
       reportAppError('ApiService.$method $path', e, stack);
       throw ApiException(

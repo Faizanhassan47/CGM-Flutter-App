@@ -10,6 +10,17 @@ import '../core/utils/app_error_report.dart';
 import '../services/logging_http_client.dart';
 import 'endpoints.dart';
 
+/// Thrown when [AxiosInstance.warmupNetworkLock] blocks a non-auth request.
+class AxiosWarmupLockException implements Exception {
+  const AxiosWarmupLockException([
+    this.message =
+        'Network paused during sensor warm-up. You can log out or wait.',
+  ]);
+  final String message;
+  @override
+  String toString() => message;
+}
+
 /// Shared HTTP client for Circle CGM APIs (Dart equivalent of `axios.create()`).
 ///
 /// Base URL is **never hardcoded**. After [AppConfig.load], it follows `.env`:
@@ -21,10 +32,15 @@ import 'endpoints.dart';
 /// Does **not** log out. Backend updates `Users.AccessToken` and sets a
 /// `refreshToken` cookie; this client also stores refresh JWT securely and
 /// sends it as a `Cookie` header on mobile.
+///
+/// **Warm-up lock:** set [warmupNetworkLock] while SensorWarmupScreen is up.
+/// Every request through [client] / [get]/[post]/[put]/[delete]/[send] is
+/// gated here — do not duplicate the check in page API mixins.
 class AxiosInstance {
   AxiosInstance._();
 
-  static final http.Client _client = LoggingHttpClient(http.Client());
+  static final http.Client _client =
+      _WarmupLockClient(LoggingHttpClient(http.Client()));
   static const FlutterSecureStorage _storage = kSecureStorage;
 
   static const _accessKey = 'aima_access_token';
@@ -38,7 +54,54 @@ class AxiosInstance {
   /// Optional hook when access JWT is rotated (Socket.IO, etc.).
   static void Function(String accessToken)? onAccessTokenUpdated;
 
-  /// Underlying client (logging in debug). Prefer [get]/[post]/etc.
+  /// When true (Sensor Warm-up screen): only listed Auth routes may run.
+  static bool warmupNetworkLock = false;
+
+  /// Normalize `api/Auth/login`, `/api/Auth/login?x=1` → `api/auth/login`.
+  static String _normalizePath(String path) {
+    var p = path.trim().toLowerCase();
+    final scheme = p.indexOf('://');
+    if (scheme >= 0) {
+      try {
+        p = Uri.parse(path.trim()).path.toLowerCase();
+      } catch (_) {}
+    }
+    if (p.startsWith('/')) p = p.substring(1);
+    final q = p.indexOf('?');
+    if (q >= 0) p = p.substring(0, q);
+    return p;
+  }
+
+  /// Warm-up allowlist — Auth token lifecycle only (New_node auth.routes / auth.js):
+  /// register & social issue tokens; refresh renews AccessToken; logout NULLs it in DB.
+  static bool isWarmupAllowedPath(String path) {
+    final p = _normalizePath(path);
+    final allowed = <String>[
+      Endpoints.register.path, // create account → new AccessToken in DB
+      Endpoints.social.path, // Google → new AccessToken in DB
+      Endpoints.login.path,
+      Endpoints.refreshToken.path, // needed if access expired before logout
+      Endpoints.logout.path, // Users.AccessToken = NULL + TokenVersion++
+      Endpoints.logoutAll.path,
+    ].map(_normalizePath);
+    for (final a in allowed) {
+      if (p == a || p.startsWith('$a/')) return true;
+    }
+    return false;
+  }
+
+  static void assertWarmupAllowed(String path) {
+    if (!warmupNetworkLock) return;
+    if (isWarmupAllowedPath(path)) return;
+    debugPrint('[Axios] blocked during sensor warm-up: $path');
+    throw const AxiosWarmupLockException();
+  }
+
+  static void assertWarmupAllowedUri(Uri uri) {
+    assertWarmupAllowed(uri.path);
+  }
+
+  /// Underlying client (logging + warm-up lock). Prefer [get]/[post]/etc.
   static http.Client get client => _client;
 
   static String? get accessToken => _accessToken;
@@ -241,6 +304,7 @@ class AxiosInstance {
     bool autoRefresh = true,
     bool auth = true,
   }) {
+    assertWarmupAllowed(path);
     return _withAutoRefresh(
       () => _client.get(
         resolve(path, query),
@@ -258,6 +322,7 @@ class AxiosInstance {
     bool autoRefresh = true,
     bool auth = true,
   }) {
+    assertWarmupAllowed(path);
     return _withAutoRefresh(
       () => _client.post(
         resolve(path, query),
@@ -276,6 +341,7 @@ class AxiosInstance {
     bool autoRefresh = true,
     bool auth = true,
   }) {
+    assertWarmupAllowed(path);
     return _withAutoRefresh(
       () => _client.put(
         resolve(path, query),
@@ -293,6 +359,7 @@ class AxiosInstance {
     bool autoRefresh = true,
     bool auth = true,
   }) {
+    assertWarmupAllowed(path);
     return _withAutoRefresh(
       () => _client.delete(
         resolve(path, query),
@@ -303,6 +370,7 @@ class AxiosInstance {
   }
 
   static Future<http.StreamedResponse> send(http.BaseRequest request) {
+    assertWarmupAllowedUri(request.url);
     request.headers.addAll({
       ...authHeaders,
       if (_refreshToken != null && _refreshToken!.isNotEmpty)
@@ -313,4 +381,19 @@ class AxiosInstance {
     });
     return _client.send(request);
   }
+}
+
+/// Intercepts every [http.Client.send] used by ApiService / Axios helpers.
+class _WarmupLockClient extends http.BaseClient {
+  _WarmupLockClient(this._inner);
+  final http.Client _inner;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    AxiosInstance.assertWarmupAllowedUri(request.url);
+    return _inner.send(request);
+  }
+
+  @override
+  void close() => _inner.close();
 }

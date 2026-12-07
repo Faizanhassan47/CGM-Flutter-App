@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import '../../../../core/theme/app_theme.dart';
+import '../../../../core/utils/ble_connection_status.dart';
 import '../../../../services/bluetooth_connection_guard.dart';
 import '../../../../state/app_controller.dart';
 import '../../../onboarding/presentation/device_setup_screen.dart';
@@ -33,7 +34,7 @@ Future<void> openHomeDeviceConnection(
   );
 }
 
-/// Live glucose title row, status subtitle, and reconnect CTA.
+/// Live glucose title row, BLE status chip, and last-reading subtitle.
 class HomeReadingCard extends StatelessWidget {
   const HomeReadingCard({
     super.key,
@@ -62,6 +63,8 @@ class HomeReadingCard extends StatelessWidget {
       displayed: controller.homeDisplayedLatest,
       history: controller.history,
     );
+    final link = controller.bleConnectionStatus;
+    final btOff = !controller.bluetoothAdapterOn;
     // Warm-up is gated on SensorWarmupScreen — Home always shows live UI.
     const warming = false;
     final label = showDisconnectError
@@ -82,21 +85,36 @@ class HomeReadingCard extends StatelessWidget {
         : AppColors.success;
     final refreshing = controller.refreshingLive;
     final readingAt = scannedAt ?? lastSample?.measuredAt;
-    final subtitle = !controller.bluetoothAdapterOn
-        ? (readingAt == null
-            ? 'Bluetooth is off — live monitoring interrupted'
-            : 'Bluetooth is off. Last reading ${DateFormat.jm().format(readingAt.toLocal())}')
+    final readingTime = readingAt == null
+        ? null
+        : DateFormat.jm().format(readingAt.toLocal());
+
+    final statusChip = BleConnectionStatus.forHome(
+      bluetoothOn: !btOff,
+      showDisconnectError: showDisconnectError,
+      isBleLive: link.isLive || controller.isSdkBleLinked,
+      base: link,
+      hasReading: mg != null,
+      hasFreshLive: controller.hasFreshLiveGlucose,
+    );
+
+    final subtitle = btOff
+        ? (readingTime == null
+            ? 'Turn on Bluetooth to resume live monitoring'
+            : 'Bluetooth is off. Last reading $readingTime')
         : showDisconnectError
-            ? (lastSample == null
-                ? 'Device is not connected'
-                : 'Device is not connected. Last reading ${DateFormat.jm().format(lastSample.measuredAt.toLocal())}')
+            ? (readingTime == null
+                ? 'No sensor linked'
+                : 'Sensor not connected. Last reading $readingTime')
             : !isBleLive
-                ? (readingAt == null
-                    ? 'Reconnecting to sensor…'
-                    : 'Reconnecting… last reading at ${DateFormat.jm().format(readingAt.toLocal())}')
-                : readingAt == null
-                    ? 'No reading yet'
-                    : 'Last reading at ${DateFormat.jm().format(readingAt.toLocal())}';
+                ? (readingTime == null
+                    ? 'Trying to reach your sensor…'
+                    : controller.isLiveGlucoseStale
+                        ? 'Link up but no new reading since $readingTime — recovering…'
+                        : 'Reconnecting automatically… last reading $readingTime')
+                : readingTime == null
+                    ? 'Sensor linked — waiting for first reading'
+                    : 'Last reading at $readingTime';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -139,20 +157,19 @@ class HomeReadingCard extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 4),
-        GestureDetector(
-          onTap: !isBleLive
-              ? () => unawaited(openHomeDeviceConnection(context, controller))
-              : null,
-          child: Text(
-            subtitle,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 13,
-              color: !isBleLive ? AppColors.danger : AppColors.textSecondary,
-              fontWeight: FontWeight.w700,
-            ),
+        const SizedBox(height: 8),
+        _HomeBleStatusChip(status: statusChip),
+        const SizedBox(height: 6),
+        Text(
+          subtitle,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 13,
+            color: !isBleLive || btOff
+                ? AppColors.danger
+                : AppColors.textSecondary,
+            fontWeight: FontWeight.w700,
           ),
         ),
         if (mg != null && !warming) ...[
@@ -166,35 +183,43 @@ class HomeReadingCard extends StatelessWidget {
             ),
           ),
         ],
-        if (!isBleLive) ...[
-          const SizedBox(height: 12),
-          FilledButton.icon(
-            onPressed: () =>
-                unawaited(openHomeDeviceConnection(context, controller)),
-            icon: Icon(
-              showDisconnectError
-                  ? Icons.bluetooth_searching_rounded
-                  : Icons.bluetooth_disabled_rounded,
-              size: 20,
-            ),
-            label: Text(
-              !controller.bluetoothAdapterOn
-                  ? 'Enable Bluetooth'
-                  : showDisconnectError
-                      ? 'Connect sensor'
-                      : 'Reconnect device',
-            ),
-            style: FilledButton.styleFrom(
-              backgroundColor: AppColors.primary,
-              foregroundColor: Colors.white,
-              minimumSize: const Size.fromHeight(48),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(24),
+      ],
+    );
+  }
+}
+
+class _HomeBleStatusChip extends StatelessWidget {
+  const _HomeBleStatusChip({required this.status});
+
+  final BleConnectionStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: status.color.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: status.color.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(status.icon, size: 16, color: status.color),
+            const SizedBox(width: 6),
+            Text(
+              status.label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                color: status.color,
               ),
             ),
-          ),
-        ],
-      ],
+          ],
+        ),
+      ),
     );
   }
 }

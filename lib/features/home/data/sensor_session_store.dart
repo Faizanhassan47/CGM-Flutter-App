@@ -5,12 +5,20 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/utils/app_error_report.dart';
 
 /// Local persistence for the active [sensor_sessions] warm-up clock.
+///
 /// Countdown is computed from [warmupEndsAt] — never by polling the API.
+/// While the warm-up screen is showing, the app locks the network to Auth
+/// login / signup / logout only; offer **Log out** on that screen so the user
+/// can leave without waiting for the timer (see SensorWarmupScreen).
 class SensorSessionStore {
   SensorSessionStore._();
 
   static const _sessionKey = 'sensor_session_json';
   static const _accountKey = 'sensor_session_account';
+
+  /// True when a stored session still has warm-up time left (local clock).
+  static bool hasActiveCountdown(Map<String, dynamic>? session) =>
+      isWarmingUp(session);
 
   /// Saves the session returned by activate / getSession.
   static Future<void> save(

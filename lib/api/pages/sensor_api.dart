@@ -256,9 +256,16 @@ mixin SensorApiMixin on ApiServiceBase {
     return ApiService._map(res);
   }
 
-  /// Permanent early removal after multi-step client confirmation.
+  /// Email a 6-digit OTP before permanent unpair (password-reset style).
+  Future<Map<String, dynamic>> requestSensorUnpairOtp() async {
+    final res = await post(ApiRoutes.sensorUnpairOtp, const {});
+    return ApiService._map(res);
+  }
+
+  /// Permanent early removal after multi-step client confirmation + email OTP.
   Future<Map<String, dynamic>> permanentlyUnpairSensor({
     required String confirmPhrase,
+    required String code,
     required bool acknowledgeCannotRepair,
     required bool acknowledgeLifeLost,
     required bool acknowledgeMonitoringStops,
@@ -267,6 +274,7 @@ mixin SensorApiMixin on ApiServiceBase {
   }) async {
     final res = await post(ApiRoutes.sensorUnpair, {
       'confirmPhrase': confirmPhrase,
+      'code': code,
       'acknowledgeCannotRepair': acknowledgeCannotRepair,
       'acknowledgeLifeLost': acknowledgeLifeLost,
       'acknowledgeMonitoringStops': acknowledgeMonitoringStops,

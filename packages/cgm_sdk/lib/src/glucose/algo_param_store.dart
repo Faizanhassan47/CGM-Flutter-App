@@ -221,6 +221,30 @@ class AlgoParamStore {
     }
   }
 
+  /// Drop a stale / wrong-device peripheral handle so the next connect scans
+  /// for the QR/bind MAC instead of reattaching to another CGM.
+  Future<void> clearPeripheralId() async {
+    final ts = DateTime.now().toUtc().millisecondsSinceEpoch;
+    try {
+      await _db.batch(
+        (b) => b.insertAllOnConflictUpdate(_db.appMeta, [
+          AppMetaCompanion.insert(
+            key: _kPeripheralId,
+            value: const Value(''),
+            updatedAt: ts,
+          ),
+        ]),
+      );
+    } catch (e, st) {
+      developer.log(
+        'peripheral Failed to clear handle (ignored）',
+        name: 'AlgoParamStore',
+        error: e,
+        stackTrace: st,
+      );
+    }
+  }
+
   Future<void> saveGlsLastSequence(int sequence) async {
     final ts = DateTime.now().toUtc().millisecondsSinceEpoch;
     try {

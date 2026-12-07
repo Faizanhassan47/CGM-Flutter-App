@@ -62,8 +62,9 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
     // Persist local cache only when DB confirmed warming_up with time left.
     final sessionStatus =
         '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
-    if (sessionStatus == 'warming_up' &&
-        SensorSessionStore.remaining(activeSensorSession) > Duration.zero) {
+    final warmingNow = sessionStatus == 'warming_up' &&
+        SensorSessionStore.remaining(activeSensorSession) > Duration.zero;
+    if (warmingNow) {
       await _restoreWarmupDeadline(scheduleNotification: false);
     }
     if (activeDevice != null || _binding != null || wear != null) {
@@ -97,10 +98,12 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
         unawaited(_startBluetoothConnectionGuard());
       }
     }
-    // Logout cleared local history — refill Home from glucose API (same as pull).
-    try {
-      await ensureHomeReadingsLoaded().timeout(const Duration(seconds: 12));
-    } catch (_) {}
+    // Warm-up screen: no Home/dashboard APIs — lock engages on _bumpSession.
+    if (!warmingNow) {
+      try {
+        await ensureHomeReadingsLoaded().timeout(const Duration(seconds: 12));
+      } catch (_) {}
+    }
     _bumpSession();
     _bumpTelemetry();
   }
@@ -259,8 +262,18 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       );
     }
   }
+  /// Single-flight BLE restore — lifecycle / BtGuard / Home must share one path.
+  Future<void>? _bleRestoreInFlight;
+
   Future<void> ensureBleBackgroundCollection() async {
     if (!sdkReady) return;
+    final existing = _bleRestoreInFlight;
+    if (existing != null) {
+      await existing;
+      return;
+    }
+    final gate = Completer<void>();
+    _bleRestoreInFlight = gate.future;
     try {
       if (Platform.isAndroid) {
         // FGS needs notification permission on Android 13+.
@@ -271,14 +284,58 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
         // Doze / OEM killers: ask once to exempt Circle from battery optimization.
         await _maybeRequestBatteryOptimizationExemption();
       }
-      // Nudge cancels pending reconnect backoff and restores BLE immediately.
-      await CgmSdk.ensureCollectionRunning();
+      wear = await CgmSdk.currentWear() ?? wear;
+      // Soft reconnect UI while FGS/nudge restores the link — never flash
+      // hard "Device is not connected" when a paired session still exists.
+      if (hasPairedSensor &&
+          connection != CgmConnectionState.connected &&
+          connection != CgmConnectionState.scanning) {
+        connection = CgmConnectionState.reconnecting;
+        _bumpTelemetry();
+      }
+      if (!hasPairedSensor) {
+        await restoreLastReadingForHome();
+        _bumpTelemetry();
+        return;
+      }
+
+      // One serialized restore: FGS nudge + connect if needed + backfill path.
+      // Retries cover stale GATT after swipe-kill without overlapping scans.
+      Object? lastError;
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await CgmSdk.syncBluetoothAdapterState();
+          if (!bluetoothAdapterOn) break;
+          await CgmSdk.restoreSensorLink();
+          if (CgmSdk.isDeviceLinked || isSdkBleLinked) {
+            lastError = null;
+            break;
+          }
+        } catch (e) {
+          lastError = e;
+          debugPrint(
+            '[BLE] restore attempt $attempt/3 failed: $e',
+          );
+        }
+        if (attempt < 3) {
+          await Future<void>.delayed(Duration(milliseconds: 400 * attempt));
+        }
+      }
+      if (lastError != null) {
+        debugPrint('[BLE] ensureBleBackgroundCollection: $lastError');
+      }
+
       wear = await CgmSdk.currentWear() ?? wear;
       // Keep last reading on Home until a fresh BLE frame arrives.
       await restoreLastReadingForHome();
       _bumpTelemetry();
     } catch (e, stack) {
       reportAppError('AppController.ensureBleBackgroundCollection', e, stack);
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+      if (identical(_bleRestoreInFlight, gate.future)) {
+        _bleRestoreInFlight = null;
+      }
     }
   }
   Future<void> _maybeRequestBatteryOptimizationExemption() async {
@@ -342,15 +399,8 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   Future<void> _onBluetoothRestoredByGuard() async {
     if (!sdkReady || !authenticated) return;
     try {
-      await CgmSdk.syncBluetoothAdapterState();
+      // Single-flight restore — do not call CgmSdk.connect() again here.
       await ensureBleBackgroundCollection();
-      if (hasPairedSensor) {
-        try {
-          await CgmSdk.connect();
-        } catch (e) {
-          debugPrint('[BtGuard] connect after BT on: $e');
-        }
-      }
       await flushPendingUploads();
       unawaited(refreshHistory());
       _bumpTelemetry();
@@ -482,6 +532,10 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       });
     }
     _bumpTelemetry();
+    // Leave SensorWarmupScreen + unlock network when DB status is active/ended.
+    if (status == 'active' || status == 'ended' || !warming) {
+      _bumpSession();
+    }
     notifyListeners();
   }
   Future<void> loadActiveDeviceAndSensor() async {
@@ -553,6 +607,14 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       'AppController.resume.btGuard',
       BluetoothConnectionGuard.instance.syncOnResume,
     );
+    // Immediate soft-reconnect label before async BLE work so Home/Profile
+    // never flash Disconnected / "Device is not connected" on reopen.
+    if (sdkReady &&
+        hasPairedSensor &&
+        connection != CgmConnectionState.connected) {
+      connection = CgmConnectionState.reconnecting;
+      _bumpTelemetry();
+    }
     // Re-assert BLE collection first — OEM killers may have paused the link.
     await runIsolated(
       'AppController.resume.ble',
@@ -564,6 +626,12 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       checkWarmupFinished,
     );
     if (!authenticated) {
+      _bumpTelemetry();
+      return;
+    }
+    // Warm-up screen: Auth-only — skip device / alerts / hub / wellness HTTP.
+    if (AxiosInstance.warmupNetworkLock) {
+      await runIsolated('AppController.resume.warmup', checkWarmupFinished);
       _bumpTelemetry();
       return;
     }
@@ -582,7 +650,39 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
     unawaitedIsolated('RealtimeHub.resume', _connectRealtimeHub);
     _bumpTelemetry();
   }
+  /// Clock finished on SensorWarmupScreen — leave UI using local session only.
+  /// Server reconcile runs after [warmupNetworkLock] clears.
+  Future<void> finishWarmupLocally() async {
+    final prefs = await SharedPreferences.getInstance();
+    final end = SensorSessionStore.warmupEndsAt(activeSensorSession)?.toLocal() ??
+        _rawWarmupDeadline;
+    if (end != null && DateTime.now().isBefore(end)) return;
+
+    if (activeSensorSession != null) {
+      final ready = <String, dynamic>{
+        ...activeSensorSession!,
+        'status': 'active',
+        'remainingSeconds': 0,
+      };
+      activeSensorSession = ready;
+      await SensorSessionStore.save(ready, accountId: _warmupAccountId);
+    }
+    await _clearWarmupPrefs(prefs, cancelNotification: false);
+    await _notifySensorReadyIfNeeded(prefs);
+    _bumpTelemetry();
+    _bumpSession(); // unlocks APIs
+    if (authenticated) {
+      unawaited(loadActiveDeviceAndSensor());
+    }
+  }
+
   Future<void> checkWarmupFinished() async {
+    // Warm-up screen: Auth-only lock — no sensor HTTP; local clock only.
+    if (AxiosInstance.warmupNetworkLock) {
+      await finishWarmupLocally();
+      return;
+    }
+
     final prefs = await SharedPreferences.getInstance();
 
     // Server already active (skipWarmup / ready) — clear stale local timers.
@@ -828,9 +928,14 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   Future<void> reconnectSensor() async {
     if (!sdkReady) return;
     try {
-      await CgmSdk.syncBluetoothAdapterState();
+      // Soft UI may still say Connected during hold — force Reconnecting when
+      // the real GATT link is down so Home does not look idle.
+      if (!isSdkBleLinked) {
+        connection = CgmConnectionState.reconnecting;
+        _bumpTelemetry();
+      }
+      // Uses the same single-flight restore as lifecycle (no second connect).
       await ensureBleBackgroundCollection();
-      await CgmSdk.connect();
       _bumpTelemetry();
     } catch (e, stack) {
       reportAppError('AppController.reconnectSensor', e, stack);
@@ -840,6 +945,7 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   Future<void> unbind() async {
     await permanentlyUnpairSensor(
       confirmPhrase: 'UNPAIR',
+      code: '',
       acknowledgeCannotRepair: true,
       acknowledgeLifeLost: true,
       acknowledgeMonitoringStops: true,
@@ -850,6 +956,7 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   }
   Future<void> permanentlyUnpairSensor({
     required String confirmPhrase,
+    required String code,
     required bool acknowledgeCannotRepair,
     required bool acknowledgeLifeLost,
     required bool acknowledgeMonitoringStops,
@@ -862,6 +969,7 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
         try {
           await api.permanentlyUnpairSensor(
             confirmPhrase: confirmPhrase,
+            code: code,
             acknowledgeCannotRepair: acknowledgeCannotRepair,
             acknowledgeLifeLost: acknowledgeLifeLost,
             acknowledgeMonitoringStops: acknowledgeMonitoringStops,

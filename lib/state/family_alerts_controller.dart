@@ -21,6 +21,7 @@ mixin FamilyAlertsControllerMixin on AppControllerBase, AuthSessionControllerMix
     _familyAlertPollTimer?.cancel();
     _familyAlertPollTimer = Timer.periodic(const Duration(seconds: 45), (_) {
       if (!authenticated) return;
+      if (AxiosInstance.warmupNetworkLock) return;
       unawaitedIsolated('Alerts.familyPoll', () => loadAlerts(pageSize: 25));
     });
   }
@@ -132,6 +133,8 @@ mixin FamilyAlertsControllerMixin on AppControllerBase, AuthSessionControllerMix
     int pageSize = 25,
     bool append = false,
   }) async {
+    // Warm-up lock blocks /api/Alerts — skip instead of throwing noise.
+    if (AxiosInstance.warmupNetworkLock) return;
     if (append) {
       if (alertsLoadingMore || !alertsHasMore) return;
       alertsLoadingMore = true;

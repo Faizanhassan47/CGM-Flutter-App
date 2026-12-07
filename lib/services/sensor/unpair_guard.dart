@@ -164,11 +164,12 @@ class SensorUnpairGuard {
     }
   }
 
-  /// Opens protection dialogs; returns true only after irreversible confirm.
+  /// Opens protection dialogs. Returns the email OTP when the user confirms
+  /// on the UNPAIR screen (OTP is entered on that same dialog).
   ///
   /// Temporary disconnect / BT off never auto-unpair — this entry is only for
   /// intentional Advanced sensor removal (malfunction / replacement).
-  Future<bool> requestSensorUnpair(
+  Future<String?> requestSensorUnpair(
     BuildContext context,
     AppController controller,
   ) async {
@@ -179,7 +180,7 @@ class SensorUnpairGuard {
         title: 'No active sensor',
         message: 'There is no paired sensor to remove.',
       );
-      return false;
+      return null;
     }
 
     // BT off / temporary disconnect never auto-unpair elsewhere; Advanced
@@ -196,14 +197,14 @@ class SensorUnpairGuard {
       life: life,
       expired: expired,
     );
-    if (first != true || !context.mounted) return false;
+    if (first != true || !context.mounted) return null;
 
-    final second = await showSensorUnpairFinalConfirmDialog(
+    return showSensorUnpairFinalConfirmDialog(
       context,
       sensorId: sensorId,
       life: life,
+      onSendOtp: () => controller.api.requestSensorUnpairOtp(),
     );
-    return second == true;
   }
 
   String _sensorId(AppController c) {

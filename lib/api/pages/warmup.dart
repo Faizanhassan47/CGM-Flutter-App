@@ -1,16 +1,26 @@
 import '../api_endpoint.dart';
 import '../endpoints.dart';
 
-/// APIs used by the dedicated Sensor Warm-up page.
+/// Sensor Warm-up page API policy.
 ///
-/// Backend decision (old sensor → skip, new sensor → countdown) comes from:
-/// - Devices: [Endpoints.devices] / register (`devices.service` known BLE)
-/// - Sessions: [Endpoints.sensorSession] / activate / ready
-///   (`sensor-sessions.service` `shouldSkipWarmupForIdentity`)
+/// While [SensorWarmupScreen] is visible, **only** `/api/Auth/*` may run
+/// ([AxiosInstance.warmupNetworkLock] → login / register / logout / …).
+/// Countdown is local from [SensorSessionStore].
 abstract final class WarmupApis {
   WarmupApis._();
 
-  static const devices = Endpoints.devices;
+  /// Allowed during warm-up (matches [AxiosInstance.isWarmupAllowedPath]).
+  static const duringWarmupScreen = <ApiEndpoint>[
+    Endpoints.register,
+    Endpoints.social,
+    Endpoints.login,
+    Endpoints.refreshToken,
+    Endpoints.logout,
+    Endpoints.logoutAll,
+  ];
+
+  /// Used around warm-up (setup / post-countdown), not while the timer UI is up.
+  static const devices = Endpoints.devicesList;
   static const devicesRegister = Endpoints.devicesRegister;
   static const sensorsActive = Endpoints.sensorsActive;
   static const sensorsStart = Endpoints.sensorsStart;
@@ -18,7 +28,7 @@ abstract final class WarmupApis {
   static const sensorSession = Endpoints.sensorSession;
   static const sensorReady = Endpoints.sensorReady;
 
-  static const List<ApiEndpoint> all = [
+  static const List<ApiEndpoint> setupAroundWarmup = [
     devices,
     devicesRegister,
     sensorsActive,
@@ -26,5 +36,10 @@ abstract final class WarmupApis {
     sensorActivate,
     sensorSession,
     sensorReady,
+  ];
+
+  static const List<ApiEndpoint> all = [
+    ...duringWarmupScreen,
+    ...setupAroundWarmup,
   ];
 }

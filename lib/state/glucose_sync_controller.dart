@@ -8,23 +8,80 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
   bool _maybeUpdateHomeDisplay(GlucoseSample sample, {bool force = false}) {
     if (sample.value == null) return false;
     final now = DateTime.now();
-    if (!force &&
-        _homeDisplayedSample != null &&
-        _homeDisplayedAt != null &&
-        now.difference(_homeDisplayedAt!) < AppControllerBase._homeLiveDisplayInterval) {
+    final current = _homeDisplayedSample;
+    if (force || current == null || current.value == null) {
+      _homeDisplayedSample = sample;
+      _homeDisplayedAt = now;
+      return true;
+    }
+
+    final newerByTime = sample.measuredAt.isAfter(current.measuredAt);
+    final newerBySeq =
+        sample.wearId == current.wearId && sample.seq > current.seq;
+    final isNewer = newerByTime || newerBySeq;
+    // Never replace the card with an older reading.
+    if (!isNewer) return false;
+
+    final cadenceElapsed = _homeDisplayedAt == null ||
+        now.difference(_homeDisplayedAt!) >=
+            AppControllerBase._homeLiveDisplayInterval;
+    // Card painted from an old DB/local seed (e.g. 9:59) while phone clock is
+    // already later — allow the first newer live sample through immediately.
+    final displayedReadingStale = now
+            .difference(current.measuredAt.toLocal())
+            .abs() >
+        AppControllerBase._liveFreshWindow;
+
+    if (!cadenceElapsed && !displayedReadingStale) {
       return false;
     }
+
     _homeDisplayedSample = sample;
     _homeDisplayedAt = now;
     return true;
   }
+
+  /// Pick the newest usable sample (live / history) and push it onto the Home card.
+  bool _promoteNewestToHomeDisplay({bool force = false}) {
+    GlucoseSample? best = latest;
+    if (history.isNotEmpty) {
+      for (var i = history.length - 1; i >= 0; i--) {
+        final s = history[i];
+        if (s.value == null) continue;
+        if (best?.value == null ||
+            s.measuredAt.isAfter(best!.measuredAt) ||
+            (s.wearId == best.wearId && s.seq > best.seq)) {
+          best = s;
+        }
+        break; // history is time-sorted; last usable near the end is enough
+      }
+    }
+    // Prefer the true newest in the tail (scan last ~30 in case of disorder).
+    if (history.length > 1) {
+      final start = history.length > 30 ? history.length - 30 : 0;
+      for (var i = start; i < history.length; i++) {
+        final s = history[i];
+        if (s.value == null) continue;
+        if (best?.value == null ||
+            s.measuredAt.isAfter(best!.measuredAt) ||
+            (s.wearId == best.wearId && s.seq > best.seq)) {
+          best = s;
+        }
+      }
+    }
+    if (best?.value == null) return false;
+    latest = best;
+    return _maybeUpdateHomeDisplay(best!, force: force);
+  }
+
   void _ensureHomeDisplayTimer() {
     _homeDisplayTimer ??= Timer.periodic(const Duration(minutes: 1), (_) {
-      final sample = latest;
-      if (sample?.value == null) return;
-      if (_maybeUpdateHomeDisplay(sample!)) {
-        _bumpTelemetry();
+      var changed = _promoteNewestToHomeDisplay();
+      // Flip Home off "Connected · live" when the last packet ages out.
+      if (isSdkBleLinked && !hasFreshLiveGlucose) {
+        changed = true;
       }
+      if (changed) _bumpTelemetry();
     });
   }
   Future<List<Map<String, dynamic>>> _readUploadQueue() =>
@@ -164,10 +221,11 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
         final instant = pulled!;
         latest = instant;
         lastLiveAt = DateTime.now();
-        _maybeUpdateHomeDisplay(instant, force: true);
         _appendHistory([instant]);
+        // Force the newest local/live sample onto the card (not stale DB 9:59).
+        _promoteNewestToHomeDisplay(force: true);
         unawaited(_maybeLocalGlucoseAlert(instant));
-        // Refresh / reload icon: POST live reading to DB instantly every time.
+        // Refresh / reload: queue + sync-bulk immediately (not single POST).
         await _upload([instant], fromLive: true, forceImmediate: true);
         await flushPendingUploads();
         _bumpTelemetry();
@@ -199,7 +257,8 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       if (sample?.value != null) {
         latest = sample;
         lastLiveAt = DateTime.now();
-        _maybeUpdateHomeDisplay(sample!, force: true);
+        _appendHistory([sample!]);
+        _promoteNewestToHomeDisplay(force: true);
         await _upload([sample], fromLive: true, forceImmediate: true);
       } else if (_sdkConnection != CgmConnectionState.connected) {
         error = 'Sensor is not connected. Keep the phone close and try again.';
@@ -209,6 +268,7 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       }
       await flushPendingUploads();
       unawaited(refreshHistory());
+      _promoteNewestToHomeDisplay(force: true);
       _bumpTelemetry();
     } catch (e) {
       error = 'Could not refresh sensor reading.';
@@ -494,8 +554,7 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     }
 
     // No bound sensor / scanning: reflect immediately (not a flap).
-    final hasBoundSensor =
-        wear != null || _binding != null || activeDevice != null;
+    final hasBoundSensor = hasPairedSensor;
     if (value == CgmConnectionState.scanning || !hasBoundSensor) {
       _connectionHoldTimer?.cancel();
       _connectionHoldTimer = null;
@@ -507,30 +566,12 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     }
 
     // SDK often disconnects briefly for backfill / collection restart / app reopen.
-    // Keep Connected or Reconnecting UI so Home still shows the last reading
-    // instead of a false "Device is not connected" flash.
+    // Hold last reading via Reconnecting — never fake Connected while GATT is down
+    // (phone Settings would not show the link either).
     final softDrop = value == CgmConnectionState.reconnecting ||
         value == CgmConnectionState.disconnected ||
         value == CgmConnectionState.connecting;
     if (hasBoundSensor && softDrop) {
-      if (connection == CgmConnectionState.connected ||
-          connection == CgmConnectionState.reconnecting) {
-        if (connection == CgmConnectionState.connected) {
-          // Stay on Connected during the grace window.
-        } else {
-          // Already reconnecting after reopen — keep that label.
-        }
-        _connectionHoldTimer ??= Timer(AppControllerBase._connectionHold, () {
-          _connectionHoldTimer = null;
-          if (_sdkConnection == CgmConnectionState.connected) return;
-          final prevUi = connection;
-          connection = _sdkConnection;
-          _bumpTelemetry();
-          _maybeNotifySensorDisconnect(prevUi, connection);
-        });
-        return;
-      }
-      // Cold start: show Reconnecting (not hard disconnect) until BLE returns.
       if (connection != CgmConnectionState.reconnecting) {
         connection = CgmConnectionState.reconnecting;
         _bumpTelemetry();
@@ -747,7 +788,8 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
     }
     final key = 'uploaded_seq_${currentWear.wearId}';
     final lastSeq = prefs.getInt(key) ?? -1;
-    // Live frames: normal → file queue (5 min). Refresh → POST instantly.
+    // Live frames → file queue. Normal wait = 5 min; pull-to-refresh flushes
+    // immediately via sync-bulk (includes any pending local rows).
     if (fromLive) {
       final wearSamples =
           samples.where((x) => x.wearId == currentWear.wearId).toList();
@@ -771,48 +813,23 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
           'value=${sample.value}',
         );
       }
-      if (live.isNotEmpty && forceImmediate) {
-        // User refresh: send live reading to DB immediately, every time.
-        for (final sample in live) {
-          final mg = displayMgDl(sample);
-          if (mg == null) continue;
-          final measurementTime = _exactMeasurementTimeUtc(sample);
-          final receivedAt = DateTime.now().toUtc().toIso8601String();
-          try {
-            await api.saveMeasurement(
-              sensorId: binding.sensorId,
-              glucoseValue: mg,
-              measurementTime: measurementTime,
-              sequenceNumber: sample.seq & 0xffff,
-              we1CurrentNa: sample.rawCurrent,
-              deviceTemperatureC: sample.temperature,
-              batteryVoltageMv: sample.voltage?.round(),
-              receivedAt: receivedAt,
-              source: 'live',
-            );
-            final seq = sample.seq & 0xffff;
-            if (seq > lastSeq) await prefs.setInt(key, seq);
-            debugPrint(
-              '[GLUCOSE-LIVE] IMMEDIATE OK seq=$seq mg=$mg '
-              'sensor=${binding.sensorId}',
-            );
-          } catch (e) {
-            debugPrint(
-              '[GLUCOSE-LIVE] IMMEDIATE FAIL seq=${sample.seq} → queue: $e',
-            );
-            await _enqueueUploadRows(binding.sensorId, [sample]);
-          }
-        }
-      } else if (live.isNotEmpty) {
+      if (live.isNotEmpty) {
         await _enqueueUploadRows(binding.sensorId, live);
         final highest = live
             .map((s) => s.seq & 0xffff)
             .fold<int>(lastSeq, (a, b) => b > a ? b : a);
         if (highest > lastSeq) await prefs.setInt(key, highest);
         debugPrint(
-          '[GLUCOSE-LIVE] queued ${live.length} live sample(s) '
-          'sensor=${binding.sensorId}',
+          forceImmediate
+              ? '[GLUCOSE-LIVE] REFRESH queued ${live.length} for sync-bulk '
+                  'sensor=${binding.sensorId}'
+              : '[GLUCOSE-LIVE] queued ${live.length} live sample(s) '
+                  'sensor=${binding.sensorId}',
         );
+        if (forceImmediate) {
+          // Push queued local + this pull now (bulk), do not wait 5 min.
+          _scheduleBulkUpload(forceNow: true);
+        }
       }
       // Non-fresh frames on the glucose stream (Excel fill) still go to the queue.
       final fill = samples

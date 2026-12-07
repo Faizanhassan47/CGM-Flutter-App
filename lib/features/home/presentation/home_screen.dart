@@ -38,8 +38,10 @@ class HomeScreen extends StatelessWidget {
           child: RefreshIndicator(
             color: AppTheme.primaryPurple,
             onRefresh: () async {
-              await controller.ensureHomeReadingsLoaded(force: true);
+              // Live/local first so Home shows the newest sensor reading,
+              // then refresh dashboard/DB (must not leave a stale card).
               await controller.refreshLiveGlucose();
+              await controller.ensureHomeReadingsLoaded(force: true);
             },
             child: ListView(
               cacheExtent: UiPerf.listCacheExtent(context),

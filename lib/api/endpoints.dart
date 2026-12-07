@@ -200,10 +200,15 @@ abstract final class Endpoints {
     path: 'api/sensor/ready',
     purpose: 'Mark session active after BLE ready',
   );
+  static const sensorUnpairOtp = ApiEndpoint(
+    method: 'POST',
+    path: 'api/sensor/unpair-otp',
+    purpose: 'Email OTP before permanent sensor unpair',
+  );
   static const sensorUnpair = ApiEndpoint(
     method: 'POST',
     path: 'api/sensor/unpair',
-    purpose: 'Permanent sensor removal after confirmation',
+    purpose: 'Permanent sensor removal after confirmation + OTP',
   );
 
   // ---------------------------------------------------------------------------
@@ -564,6 +569,7 @@ abstract final class Endpoints {
     sensorActivate,
     sensorSession,
     sensorReady,
+    sensorUnpairOtp,
     sensorUnpair,
     glucoseMeasurement,
     glucoseSyncBulk,
