@@ -13,9 +13,8 @@ import '../system/circle_local_media_store.dart';
 /// Stored under WhatsApp-style Circle media data folder (not SharedPreferences):
 /// `Android/media/com.circle/Circle/Media/Data/glucose_upload_queue.json`
 ///
-/// New readings wait [bulkInterval], then **all** pending rows are pushed in
-/// [flushBatchSize] batches. Failed rows are retried; only confirmed uploads
-/// are removed from the file.
+/// Readings flush ASAP in [flushBatchSize] batches. Failed rows are retried;
+/// only confirmed uploads are removed from the file.
 class GlucoseUploadQueueStore {
   GlucoseUploadQueueStore._();
 
@@ -32,8 +31,8 @@ class GlucoseUploadQueueStore {
   /// Bulk POST chunk size (server-safe).
   static const flushBatchSize = 25;
 
-  /// New data waits this long, then everything pending is pushed at once.
-  static const bulkInterval = Duration(minutes: 5);
+  /// No delay — push pending rows as soon as they are queued.
+  static const bulkInterval = Duration.zero;
 
   /// After a failed flush, retry leftovers quickly.
   static const failRetryInterval = Duration(seconds: 30);

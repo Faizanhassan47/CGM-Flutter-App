@@ -99,7 +99,9 @@ class GlucosePipelineRepository {
 
     final now = DateTime.now().toUtc();
     final lowerBound = DateTime.utc(2020);
-    final upperBound = now.add(const Duration(days: 1));
+    // Reject far-future stamps (bad skew / Excel pocket racing ahead). A few
+    // minutes of grace covers phone/device jitter without allowing +1h ghosts.
+    final upperBound = now.add(const Duration(minutes: 5));
     var inserted = 0;
     await _db.batch((b) {
       for (final bytes in framesBytes) {
@@ -508,11 +510,21 @@ class GlucosePipelineRepository {
             final isPlaceholder =
                 dupRow.glucoseValue1 == null && dupRow.abnormalFlag == '1';
             final newHasSignal = (next.rawCurrent ?? 0) > zeroCurrentEps;
-            if (isPlaceholder && newHasSignal) {
+            // Same wall-minute with a *higher* device SN means the older row was
+            // mis-timed (Excel pocket / skew raced ahead). Keep the newer SN.
+            final newerSeq =
+                next.recordSeq != null &&
+                dupRow.recordSeq != null &&
+                next.recordSeq! > dupRow.recordSeq!;
+            if ((isPlaceholder && newHasSignal) || newerSeq) {
               DevLog.instance.add(
                 'collect',
-                'At the same time, the placeholder row is overwritten by real data. seq=${next.recordSeq} '
-                    'ts=${next.measureTime.toUtc()} current=${next.rawCurrent}nA',
+                newerSeq
+                    ? 'Same-minute overwrite by higher seq=${next.recordSeq} '
+                        '(was seq=${dupRow.recordSeq}) ts=${next.measureTime.toUtc()} '
+                        'current=${next.rawCurrent}nA'
+                    : 'At the same time, the placeholder row is overwritten by real data. seq=${next.recordSeq} '
+                        'ts=${next.measureTime.toUtc()} current=${next.rawCurrent}nA',
               );
               await _deleteRowsAt(next.wearId, next.measureTime);
               // The normal process that falls below is recalculated and rewritten, and there is no way to go _completeDuplicate

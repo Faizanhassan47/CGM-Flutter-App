@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import '../../../core/constants/app_config.dart';
 
@@ -40,7 +42,24 @@ class GoogleAuthService {
     try {
       await client.signOut();
     } catch (_) {}
-    return client.signIn();
+    try {
+      return await client.signIn();
+    } on PlatformException catch (e, stack) {
+      debugPrint(
+        '[GoogleAuth] PlatformException code=${e.code} message=${e.message} '
+        'details=${e.details}',
+      );
+      debugPrintStack(stackTrace: stack);
+      // Surface SHA-1 / Firebase misconfig instead of a silent null return.
+      final detail = '${e.code} ${e.message} ${e.details}'.toLowerCase();
+      if (detail.contains('10') || detail.contains('developer_error')) {
+        throw StateError(
+          'ApiException: 10 DEVELOPER_ERROR — add this app SHA-1 in Firebase '
+          '(Android app com.aima.circle), then retry Google sign-in.',
+        );
+      }
+      rethrow;
+    }
   }
 
   /// Current Google account photo without prompting (null if signed out).

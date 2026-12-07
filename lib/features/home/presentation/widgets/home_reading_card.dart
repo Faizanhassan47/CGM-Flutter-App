@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
@@ -33,7 +31,7 @@ Future<void> openHomeDeviceConnection(
   );
 }
 
-/// Glucose title, refresh, last-reading time, and range label (no BLE chip).
+/// Glucose title, last-reading time, and range label (no BLE chip / refresh).
 class HomeReadingCard extends StatelessWidget {
   const HomeReadingCard({
     super.key,
@@ -61,7 +59,6 @@ class HomeReadingCard extends StatelessWidget {
     final chipColor = isUrgentLow || isHigh || (mg != null && !inTarget)
         ? AppColors.danger
         : AppColors.success;
-    final refreshing = controller.refreshingLive;
     final readingAt = scannedAt ?? lastSample?.measuredAt;
     final readingTime = readingAt == null
         ? null
@@ -80,43 +77,14 @@ class HomeReadingCard extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            const Expanded(
-              child: Text(
-                'Your glucose',
-                style: TextStyle(
-                  fontSize: 28,
-                  fontWeight: FontWeight.w800,
-                  color: AppColors.textPrimary,
-                  letterSpacing: -0.4,
-                ),
-              ),
-            ),
-            IconButton(
-              tooltip: 'Refresh sensor reading',
-              onPressed: refreshing
-                  ? null
-                  : () => unawaited(controller.refreshLiveGlucose()),
-              icon: refreshing
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2.2,
-                        color: AppColors.primary,
-                      ),
-                    )
-                  : const Icon(Icons.refresh_rounded, size: 22),
-              color: AppColors.primary,
-              style: IconButton.styleFrom(
-                backgroundColor: AppColors.primarySoft,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-            ),
-          ],
+        const Text(
+          'Your glucose',
+          style: TextStyle(
+            fontSize: 28,
+            fontWeight: FontWeight.w800,
+            color: AppColors.textPrimary,
+            letterSpacing: -0.4,
+          ),
         ),
         if (readingTime != null) ...[
           const SizedBox(height: 6),

@@ -72,17 +72,23 @@ class AxiosInstance {
     return p;
   }
 
-  /// Warm-up allowlist — Auth token lifecycle only (New_node auth.routes / auth.js):
-  /// register & social issue tokens; refresh renews AccessToken; logout NULLs it in DB.
+  /// Warm-up allowlist — Auth + live glucose so Home/History/DB stay current.
   static bool isWarmupAllowedPath(String path) {
     final p = _normalizePath(path);
     final allowed = <String>[
-      Endpoints.register.path, // create account → new AccessToken in DB
-      Endpoints.social.path, // Google → new AccessToken in DB
+      Endpoints.register.path,
+      Endpoints.social.path,
       Endpoints.login.path,
-      Endpoints.refreshToken.path, // needed if access expired before logout
-      Endpoints.logout.path, // Users.AccessToken = NULL + TokenVersion++
+      Endpoints.refreshToken.path,
+      Endpoints.logout.path,
       Endpoints.logoutAll.path,
+      Endpoints.glucoseMeasurement.path,
+      Endpoints.glucoseSyncBulk.path,
+      Endpoints.glucoseHistory.path,
+      Endpoints.glucoseSummary.path,
+      Endpoints.glucoseLatest.path,
+      Endpoints.sensorsActive.path,
+      Endpoints.notificationEndpoints.path,
     ].map(_normalizePath);
     for (final a in allowed) {
       if (p == a || p.startsWith('$a/')) return true;

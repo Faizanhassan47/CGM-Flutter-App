@@ -256,7 +256,7 @@ class LinkedDeviceScreen extends StatelessWidget {
   }
 
   Future<void> _advancedRemoval(BuildContext context) async {
-    // Warning → acknowledgements + type UNPAIR.
+    // Warning → acknowledgements + type UNPAIR (no email OTP).
     final confirmed = await SensorUnpairGuard.instance.requestSensorUnpair(
       context,
       controller,

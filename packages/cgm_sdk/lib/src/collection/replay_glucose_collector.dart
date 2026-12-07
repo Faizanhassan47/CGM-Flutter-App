@@ -82,10 +82,16 @@ class ReplayGlucoseCollector {
       nowProvider().toUtc().difference(anchorWallClock).inSeconds ~/
           interval.inSeconds;
 
-  /// seq Slot timestamp（UTC Second）。
-  int _tsForSlot(int seq) =>
-      anchorTs.millisecondsSinceEpoch ~/ 1000 +
-      (seq - anchorSeq) * interval.inSeconds;
+  /// seq Slot timestamp（UTC Second）。Never stamp ahead of wall clock — a
+  /// future [anchorTs] (bad skew) otherwise races Excel minutes into the
+  /// future and blocks live 0xB0 on the same timeline.
+  int _tsForSlot(int seq) {
+    final raw =
+        anchorTs.millisecondsSinceEpoch ~/ 1000 +
+        (seq - anchorSeq) * interval.inSeconds;
+    final nowSec = nowProvider().toUtc().millisecondsSinceEpoch ~/ 1000;
+    return raw > nowSec ? nowSec : raw;
+  }
 
   /// Run for one round: The transmitter will give way when sending frames, otherwise it will `[Waiting for slot .. Current slot]` Press slot by slot Excel Framing
   /// （Use slot timestamp instead now）Drop framebuffer, again drain feed algorithm。

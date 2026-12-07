@@ -5,29 +5,26 @@ import 'package:path_provider/path_provider.dart';
 
 /// WhatsApp-style on-device folder for Circle local JSON “database” files.
 ///
-/// Android:
+/// Preferred Android path:
 /// `…/Android/media/com.circle/Circle/Media/Data/`
 ///
-/// iOS / fallback:
-/// `<app documents>/Circle/Media/Data/`
-///
-/// Used for pending glucose queue + last Home reading so data survives offline
-/// and can bulk-upload when the network returns (more room than prefs).
+/// If the OS denies that folder (app id is still `com.aima.circle`), falls back
+/// to the app-owned media / data / documents tree so uploads still work.
 class CircleLocalMediaStore {
   CircleLocalMediaStore._();
 
   static final CircleLocalMediaStore instance = CircleLocalMediaStore._();
 
-  /// Public media package folder (not the Play Store applicationId).
-  static const androidMediaPackage = 'com.circle';
-
+  static const preferredMediaPackage = 'com.circle';
   static const brandFolder = 'Circle';
   static const mediaFolder = 'Media';
   static const dataFolder = 'Data';
 
   Directory? _cached;
 
-  /// Root data directory (created if missing).
+  /// Drop cached dir after a write denial so the next call re-probes fallbacks.
+  void invalidate() => _cached = null;
+
   Future<Directory> dataDir() async {
     final cached = _cached;
     if (cached != null) return cached;
@@ -57,66 +54,59 @@ class CircleLocalMediaStore {
     return File('${dir.path}/$name');
   }
 
-  /// Prefer WhatsApp-like `Android/media/com.circle/Circle/Media/Data`.
   Future<Directory> _androidMediaDataDir() async {
-    // getExternalStorageDirectory → …/Android/data/<pkg>/files
     final ext = await getExternalStorageDirectory();
+    final candidates = <Directory>[];
+
     if (ext != null) {
-      final mediaRoot = ext.path
+      final appMediaRoot = ext.path
           .replaceFirst('/Android/data/', '/Android/media/')
           .replaceFirst(RegExp(r'/files/?$'), '');
-      // Force brand folder name (not com.aima.circle applicationId).
-      final mediaBase = mediaRoot.contains('/Android/media/')
-          ? mediaRoot.replaceFirst(
+      final preferredBase = appMediaRoot.contains('/Android/media/')
+          ? appMediaRoot.replaceFirst(
               RegExp(r'/Android/media/[^/]+'),
-              '/Android/media/$androidMediaPackage',
+              '/Android/media/$preferredMediaPackage',
             )
-          : mediaRoot;
-      final target = Directory(
-        '$mediaBase/$brandFolder/$mediaFolder/$dataFolder',
-      );
-      await _migrateLegacyAimaFolder(mediaRoot, target);
-      return target;
-    }
-    final docs = await getApplicationDocumentsDirectory();
-    return Directory(
-      '${docs.path}/$brandFolder/$mediaFolder/$dataFolder',
-    );
-  }
+          : appMediaRoot;
 
-  /// One-shot copy from old `Android/media/com.aima.circle/...` if present.
-  Future<void> _migrateLegacyAimaFolder(
-    String legacyMediaRoot,
-    Directory target,
-  ) async {
-    try {
-      final legacy = Directory(
-        '$legacyMediaRoot/$brandFolder/$mediaFolder/$dataFolder',
+      // App-owned paths first — com.circle is often denied while applicationId
+      // is still com.aima.circle (PathAccessException on write).
+      candidates.add(
+        Directory('$appMediaRoot/$brandFolder/$mediaFolder/$dataFolder'),
       );
-      if (!await legacy.exists()) return;
-      if (legacy.path == target.path) return;
-      if (!await target.exists()) {
-        await target.create(recursive: true);
-      }
-      await for (final entity in legacy.list()) {
-        if (entity is! File) continue;
-        final name = entity.uri.pathSegments.isNotEmpty
-            ? entity.uri.pathSegments.last
-            : '';
-        if (name.isEmpty) continue;
-        final dest = File('${target.path}/$name');
-        if (await dest.exists()) continue;
-        await entity.copy(dest.path);
-      }
-      if (kDebugMode) {
-        debugPrint(
-          '[CircleMedia] migrated legacy aima media → ${target.path}',
+      candidates.add(
+        Directory(
+          '${ext.path}/$brandFolder/$mediaFolder/$dataFolder',
+        ),
+      );
+      if (preferredBase != appMediaRoot) {
+        candidates.add(
+          Directory('$preferredBase/$brandFolder/$mediaFolder/$dataFolder'),
         );
       }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('[CircleMedia] legacy migrate skipped: $e');
+    }
+
+    final docs = await getApplicationDocumentsDirectory();
+    candidates.add(
+      Directory('${docs.path}/$brandFolder/$mediaFolder/$dataFolder'),
+    );
+
+    for (final dir in candidates) {
+      try {
+        if (!await dir.exists()) {
+          await dir.create(recursive: true);
+        }
+        final probe = File('${dir.path}/.circle_write_probe');
+        await probe.writeAsString('ok', flush: true);
+        await probe.delete();
+        return dir;
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('[CircleMedia] not writable ${dir.path}: $e');
+        }
       }
     }
+
+    return candidates.last;
   }
 }

@@ -28,6 +28,27 @@ class ApiException implements Exception {
   final int? statusCode;
   final Map<String, dynamic>? data;
 
+  /// Maps socket / DNS failures to a user-facing message (BASE_URL may be fine).
+  static String networkMessageFor(Object error) {
+    final raw = '$error'.toLowerCase();
+    if (raw.contains('failed host lookup') ||
+        raw.contains('no address associated with hostname') ||
+        raw.contains('name resolution') ||
+        raw.contains('errno = 7')) {
+      return 'No internet on this phone (DNS failed). '
+          'Turn on Wi‑Fi or mobile data, then try again.';
+    }
+    if (raw.contains('network is unreachable') ||
+        raw.contains('socketexception') ||
+        raw.contains('connection refused') ||
+        raw.contains('connection reset') ||
+        raw.contains('timed out') ||
+        raw.contains('timeout')) {
+      return 'Network error. Check Wi‑Fi / mobile data and try again.';
+    }
+    return 'Network error. Check your connection and try again.';
+  }
+
   /// Nest ApiQueue `QUEUE_BUSY` (503) — lane wait queue was full.
   bool get isQueueBusy {
     if (_queueCode == 'QUEUE_BUSY') return true;
@@ -326,7 +347,7 @@ class ApiService
     } catch (e, stack) {
       reportAppError('ApiService.$method $path', e, stack);
       throw ApiException(
-        'Network error. Check your connection and try again.',
+        ApiException.networkMessageFor(e),
         data: {'cause': '$e'},
       );
     }

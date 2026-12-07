@@ -20,17 +20,25 @@ class HomeLastReadingStore {
   Future<void> save(GlucoseSample sample, {required String accountId}) async {
     final account = accountId.trim().toLowerCase();
     if (account.isEmpty || sample.value == null) return;
+    final payload = <String, dynamic>{
+      'accountId': account,
+      'sample': sample.toMap(),
+      'savedAt': DateTime.now().toUtc().toIso8601String(),
+    };
+    final body = jsonEncode(payload);
     try {
       final file = await CircleLocalMediaStore.instance.file(fileName);
-      final payload = <String, dynamic>{
-        'accountId': account,
-        'sample': sample.toMap(),
-        'savedAt': DateTime.now().toUtc().toIso8601String(),
-      };
-      await file.writeAsString(jsonEncode(payload), flush: true);
+      await file.writeAsString(body, flush: true);
     } catch (e) {
-      if (kDebugMode) {
-        debugPrint('[HomeLastReading] save failed: $e');
+      // Denied path (e.g. Android/media/com.circle) — re-probe fallbacks once.
+      CircleLocalMediaStore.instance.invalidate();
+      try {
+        final file = await CircleLocalMediaStore.instance.file(fileName);
+        await file.writeAsString(body, flush: true);
+      } catch (e2) {
+        if (kDebugMode) {
+          debugPrint('[HomeLastReading] save failed: $e2');
+        }
       }
     }
   }

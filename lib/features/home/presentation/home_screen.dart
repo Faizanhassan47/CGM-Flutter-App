@@ -35,31 +35,22 @@ class HomeScreen extends StatelessWidget {
         color: AppColors.background,
         child: SafeArea(
           bottom: false,
-          child: RefreshIndicator(
-            color: AppTheme.primaryPurple,
-            onRefresh: () async {
-              // Pull reading only — do not call reconnect (that flaps GATT).
-              await controller.refreshLiveGlucose();
-              // Dashboard/DB after; never force BLE restore on scroll-refresh.
-              await controller.ensureHomeReadingsLoaded(force: true);
-            },
-            child: ListView(
-              cacheExtent: UiPerf.listCacheExtent(context),
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-              children: [
-                HomeHeader(controller: controller),
-                const SizedBox(height: 16),
-                HomeTelemetrySection(
-                  controller: controller,
-                  isActive: isActive,
-                  activeTabListenable: activeTabListenable,
-                  tabIndex: tabIndex,
-                ),
-                const SizedBox(height: 14),
-                ReminderHomeCards(api: controller.api),
-                const SizedBox(height: 24),
-              ],
-            ),
+          child: ListView(
+            cacheExtent: UiPerf.listCacheExtent(context),
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            children: [
+              HomeHeader(controller: controller),
+              const SizedBox(height: 16),
+              HomeTelemetrySection(
+                controller: controller,
+                isActive: isActive,
+                activeTabListenable: activeTabListenable,
+                tabIndex: tabIndex,
+              ),
+              const SizedBox(height: 14),
+              ReminderHomeCards(api: controller.api),
+              const SizedBox(height: 24),
+            ],
           ),
         ),
       ),

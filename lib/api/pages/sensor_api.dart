@@ -210,17 +210,15 @@ mixin SensorApiMixin on ApiServiceBase {
   ///
   /// Returns `null` on 404 (no active sensor). Rethrows other [ApiException]s
   /// so callers do not treat a network blip as "no sensor".
+  /// Server may rehydrate Sensors from a live sensor_sessions row.
   Future<Map<String, dynamic>?> getActiveSensor() async {
-    // Disabled on Flutter: do not hit GET api/Sensors/active.
-    // Keep last known local activeSensor / binding / dashboard payload.
-    return null;
-    // try {
-    //   final res = await get(ApiRoutes.sensorsActive);
-    //   return res is Map<String, dynamic> ? res : null;
-    // } on ApiException catch (e) {
-    //   if (e.statusCode == 404) return null;
-    //   rethrow;
-    // }
+    try {
+      final res = await get(ApiRoutes.sensorsActive);
+      return res is Map<String, dynamic> ? res : ApiService._map(res);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
   }
 
   /// Stop sensor session.
@@ -291,7 +289,7 @@ mixin SensorApiMixin on ApiServiceBase {
     return ApiService._map(res);
   }
 
-  /// Permanent early removal after multi-step client confirmation.
+  /// Permanent early removal after multi-step client confirmation (no OTP).
   Future<Map<String, dynamic>> permanentlyUnpairSensor({
     required String confirmPhrase,
     String code = '',
@@ -303,7 +301,6 @@ mixin SensorApiMixin on ApiServiceBase {
   }) async {
     final res = await post(ApiRoutes.sensorUnpair, {
       'confirmPhrase': confirmPhrase,
-      if (code.isNotEmpty) 'code': code,
       'acknowledgeCannotRepair': acknowledgeCannotRepair,
       'acknowledgeLifeLost': acknowledgeLifeLost,
       'acknowledgeMonitoringStops': acknowledgeMonitoringStops,

@@ -93,7 +93,9 @@ Future<void> main() async {
     }
 
     try {
-      await Firebase.initializeApp();
+      if (Firebase.apps.isEmpty) {
+        await Firebase.initializeApp();
+      }
       FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
     } catch (error, stack) {
       reportAppError('Firebase', error, stack);

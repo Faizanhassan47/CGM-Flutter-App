@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:cgm_sdk/cgm_sdk.dart';
@@ -12,6 +12,7 @@ import '../../../core/utils/ui_perf.dart';
 import '../../../state/app_controller.dart';
 import '../../../core/widgets/app_loading.dart';
 import '../../../core/widgets/page_top_bar.dart';
+import '../../home/domain/glucose_statistics.dart';
 
 class HistoryScreen extends StatefulWidget {
   const HistoryScreen({
@@ -36,6 +37,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
   DateTime? _customFrom;
   DateTime? _customTo;
   Timer? _telemetryDebounce;
+  DateTime? _lastHistoryServerRefresh;
 
   List<GlucoseSample> _serverSamples = [];
   Map<String, dynamic>? _serverSummary;
@@ -45,6 +47,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
   bool _hasMore = false;
   int _totalCount = 0;
   String? _loadError;
+  /// True when last full load used phone/SDK storage because the API failed.
+  bool _usingOfflineLocal = false;
 
   /// Server page size — first 50, then Load more / scroll for the next 50.
   static const _pageSize = HistoryApis.pageSize;
@@ -58,7 +62,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
     super.initState();
     // Live SDK ticks only matter for "Today"; longer ranges stay on server pages.
     widget.controller.telemetryRevision.addListener(_onTelemetry);
-    unawaited(_loadFromServer());
+    widget.activeTabListenable?.addListener(_onActiveTabChanged);
+    // First open (or standalone route): pull live server history immediately.
+    if (_tabActive) {
+      unawaited(_refreshLiveOnEnter());
+    }
   }
 
   @override
@@ -68,10 +76,18 @@ class _HistoryScreenState extends State<HistoryScreen> {
       oldWidget.controller.telemetryRevision.removeListener(_onTelemetry);
       widget.controller.telemetryRevision.addListener(_onTelemetry);
     }
+    if (oldWidget.activeTabListenable != widget.activeTabListenable) {
+      oldWidget.activeTabListenable?.removeListener(_onActiveTabChanged);
+      widget.activeTabListenable?.addListener(_onActiveTabChanged);
+      if (_tabActive) unawaited(_refreshLiveOnEnter());
+    } else if (!oldWidget.isActive && widget.isActive) {
+      unawaited(_refreshLiveOnEnter());
+    }
   }
 
   @override
   void dispose() {
+    widget.activeTabListenable?.removeListener(_onActiveTabChanged);
     widget.controller.telemetryRevision.removeListener(_onTelemetry);
     _telemetryDebounce?.cancel();
     super.dispose();
@@ -83,11 +99,30 @@ class _HistoryScreenState extends State<HistoryScreen> {
     return listenable.value == widget.tabIndex;
   }
 
+  /// Bottom-nav / shell: History stays mounted — refetch whenever user opens it.
+  void _onActiveTabChanged() {
+    if (!mounted || !_tabActive) return;
+    unawaited(_refreshLiveOnEnter());
+  }
+
+  Future<void> _refreshLiveOnEnter() async {
+    _lastHistoryServerRefresh = DateTime.now();
+    await _loadFromServer();
+  }
+
   void _onTelemetry() {
     if (!_tabActive || selectedFilter != 'Today') return;
     _telemetryDebounce?.cancel();
     _telemetryDebounce = Timer(const Duration(milliseconds: 1800), () {
-      if (mounted && _tabActive) setState(() {});
+      if (!mounted || !_tabActive) return;
+      // Rebuild with local live merge (future-dated rows filtered in build).
+      setState(() {});
+      final last = _lastHistoryServerRefresh;
+      if (last == null ||
+          DateTime.now().difference(last) >= const Duration(seconds: 30)) {
+        _lastHistoryServerRefresh = DateTime.now();
+        unawaited(_loadFromServer());
+      }
     });
   }
 
@@ -133,11 +168,78 @@ class _HistoryScreenState extends State<HistoryScreen> {
     return (now.subtract(Duration(days: days)), now);
   }
 
+  /// Local SDK + in-memory controller history for [start]..[end] (newest first).
+  Future<List<GlucoseSample>> _localSamplesForRange(
+    DateTime start,
+    DateTime end,
+  ) async {
+    final out = <GlucoseSample>[];
+    final keys = <String>{};
+    final now = DateTime.now();
+
+    void consider(GlucoseSample s) {
+      if (s.value == null) return;
+      if (GlucoseStatistics.isFutureDated(s, now: now)) return;
+      if (s.measuredAt.isBefore(start) || s.measuredAt.isAfter(end)) return;
+      final key =
+          '${s.wearId}:${s.seq}:${s.measuredAt.millisecondsSinceEpoch}';
+      if (keys.add(key)) out.add(s);
+    }
+
+    for (final s in widget.controller.history) {
+      consider(s);
+    }
+
+    try {
+      final queried = await CgmSdk.query(
+        from: start,
+        to: end,
+        limit: _maxLoadedReadings,
+      );
+      for (final s in queried) {
+        consider(s);
+      }
+    } catch (_) {}
+
+    out.sort((a, b) => b.measuredAt.compareTo(a.measuredAt));
+    if (out.length > _maxLoadedReadings) {
+      return out.sublist(0, _maxLoadedReadings);
+    }
+    return out;
+  }
+
+  Future<void> _applyLocalOfflineFallback(DateTime start, DateTime end) async {
+    final local = await _localSamplesForRange(start, end);
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _loadingMore = false;
+      _hasMore = false;
+      _page = 1;
+      _usingOfflineLocal = true;
+      _serverSummary = null;
+      if (local.isNotEmpty) {
+        _serverSamples = local;
+        _totalCount = local.length;
+        _loadError = 'Offline — showing local readings.';
+      } else {
+        // Keep whatever was already on screen if we had prior server data.
+        if (_serverSamples.isEmpty) {
+          _loadError = 'Could not load history. Pull to refresh.';
+        } else {
+          _loadError = 'Offline — showing last loaded readings.';
+        }
+      }
+    });
+  }
+
   Future<void> _loadFromServer({bool append = false}) async {
     if (append) {
-      if (_loadingMore || !_hasMore) return;
+      if (_loadingMore || !_hasMore || _usingOfflineLocal) return;
       setState(() => _loadingMore = true);
     } else {
+      // Avoid stacking identical full refreshes (tab enter + telemetry).
+      if (_loading) return;
       setState(() {
         _loading = true;
         _loadError = null;
@@ -164,7 +266,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
           final sample = AppController.sampleFromServerRow(
             Map<String, dynamic>.from(row),
           );
-          if (sample != null) mapped.add(sample);
+          if (sample == null || sample.value == null) continue;
+          if (GlucoseStatistics.isFutureDated(sample)) continue;
+          mapped.add(sample);
         }
       }
 
@@ -182,6 +286,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
 
       if (!mounted) return;
       setState(() {
+        _usingOfflineLocal = false;
+        _loadError = null;
         if (append) {
           // Server returns newest-first; keep that order when appending pages.
           final existing = {
@@ -219,14 +325,28 @@ class _HistoryScreenState extends State<HistoryScreen> {
         _loading = false;
         _loadingMore = false;
       });
+
+      // Server OK but empty — still show any local readings for this range.
+      if (!append && mapped.isEmpty) {
+        final local = await _localSamplesForRange(range.$1, range.$2);
+        if (!mounted || local.isEmpty) return;
+        setState(() {
+          _serverSamples = local;
+          _totalCount = local.length;
+          _hasMore = false;
+        });
+      }
     } catch (e, stack) {
       reportAppError('HistoryScreen.load', e, stack);
       if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _loadingMore = false;
-        _loadError = 'Could not load history. Pull to refresh.';
-      });
+      if (append) {
+        setState(() {
+          _loadingMore = false;
+          _loadError = 'Could not load more. Showing what you have.';
+        });
+        return;
+      }
+      await _applyLocalOfflineFallback(range.$1, range.$2);
     }
   }
 
@@ -276,9 +396,19 @@ class _HistoryScreenState extends State<HistoryScreen> {
     final rangeStart = range.$1;
     final rangeEnd = range.$2;
 
-    // Server page (newest-first) + optional unsynced local points for Today.
-    final samplesNewestFirst = List<GlucoseSample>.from(_serverSamples);
-    if (selectedFilter == 'Today') {
+    // Server page (newest-first) + unsynced / offline local points in range.
+    // Drop future-dated stamps (Excel pocket / bad skew) or History stays
+    // stuck on e.g. 1:19 while live wall-clock readings are already earlier.
+    final now = DateTime.now();
+    final samplesNewestFirst = <GlucoseSample>[
+      for (final s in _serverSamples)
+        if (s.value != null && !GlucoseStatistics.isFutureDated(s, now: now)) s,
+    ];
+    // Always merge in-memory local buffer for the visible range (Today live
+    // ticks, and offline when server pages are empty / failed).
+    if (selectedFilter == 'Today' ||
+        _usingOfflineLocal ||
+        samplesNewestFirst.isEmpty) {
       final keys = {
         for (final s in samplesNewestFirst)
           '${s.wearId}:${s.seq}:${s.measuredAt.millisecondsSinceEpoch}',
@@ -286,6 +416,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
       for (var i = widget.controller.history.length - 1; i >= 0; i--) {
         final s = widget.controller.history[i];
         if (s.value == null) continue;
+        if (GlucoseStatistics.isFutureDated(s, now: now)) continue;
         if (s.measuredAt.isBefore(rangeStart) ||
             s.measuredAt.isAfter(rangeEnd)) {
           continue;
@@ -405,8 +536,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     padding: const EdgeInsets.only(bottom: 12),
                     child: Text(
                       _loadError!,
-                      style: const TextStyle(
-                        color: AppColors.danger,
+                      style: TextStyle(
+                        color: _usingOfflineLocal
+                            ? AppTheme.textMuted
+                            : AppColors.danger,
                         fontWeight: FontWeight.w600,
                       ),
                     ),

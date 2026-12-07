@@ -3,9 +3,8 @@ import '../endpoints.dart';
 
 /// Sensor Warm-up page API policy.
 ///
-/// While [SensorWarmupScreen] is visible, **only** `/api/Auth/*` may run
-/// ([AxiosInstance.warmupNetworkLock] → login / register / logout / …).
-/// Countdown is local from [SensorSessionStore].
+/// While [SensorWarmupScreen] is visible, Auth + glucose APIs may run so
+/// readings still land in DB / History. Countdown stays local.
 abstract final class WarmupApis {
   WarmupApis._();
 
@@ -17,6 +16,13 @@ abstract final class WarmupApis {
     Endpoints.refreshToken,
     Endpoints.logout,
     Endpoints.logoutAll,
+    Endpoints.glucoseMeasurement,
+    Endpoints.glucoseSyncBulk,
+    Endpoints.glucoseHistory,
+    Endpoints.glucoseSummary,
+    Endpoints.glucoseLatest,
+    Endpoints.sensorsActive,
+    Endpoints.notificationEndpoints,
   ];
 
   /// Used around warm-up (setup / post-countdown), not while the timer UI is up.

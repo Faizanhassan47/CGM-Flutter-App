@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../../../core/theme/app_theme.dart';
@@ -66,15 +68,51 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  void _onGoogleSignIn() async {
-    setState(() => validationError = null);
+  /// Google Play Services needs real internet; USB adb reverse only covers our API.
+  static Future<bool> _googleReachable() async {
     try {
+      final result = await InternetAddress.lookup('accounts.google.com')
+          .timeout(const Duration(seconds: 2));
+      return result.isNotEmpty && result.first.rawAddress.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _onGoogleSignIn() async {
+    setState(() {
+      validationError = null;
+      signingIn = true;
+    });
+    try {
+      if (!await _googleReachable()) {
+        setState(() {
+          validationError =
+              'Google sign-in needs phone Wi‑Fi or mobile data. '
+              'Turn on network, or use email login (local API works over USB).';
+        });
+        return;
+      }
       final account = await GoogleAuthService.signIn();
-      if (account == null) return;
+      if (account == null) {
+        // Hub closed with no account — usually cancel, or Play Services failed quietly.
+        if (!await _googleReachable()) {
+          setState(() {
+            validationError =
+                'Google sign-in needs phone Wi‑Fi or mobile data. '
+                'Or use email login.';
+          });
+        }
+        return;
+      }
       final auth = await account.authentication;
       final idToken = auth.idToken;
-      if (idToken == null) {
-        setState(() => validationError = 'Could not obtain Google ID token.');
+      if (idToken == null || idToken.isEmpty) {
+        setState(() {
+          validationError =
+              'Google did not return an ID token. Check GOOGLE_SERVER_CLIENT_ID '
+              '(Web client) in .env, or sign in with email.';
+        });
         return;
       }
       await widget.controller.googleLogin(
@@ -91,12 +129,36 @@ class _LoginScreenState extends State<LoginScreen> {
                 ? e.message
                 : 'Google sign-in failed. Try again, or sign in with email.');
       });
-    } catch (e) {
-      final raw = e.toString();
-      setState(() => validationError = raw.contains('ApiException: 10')
-          ? 'Google sign-in is not set up for this install. Add this app\'s SHA-1 in Firebase, or sign in with email.'
-          : 'Google sign-in failed. Try again, or sign in with email.');
+    } catch (e, stack) {
+      debugPrint('[Login] Google sign-in failed: $e');
+      debugPrintStack(stackTrace: stack);
+      setState(() => validationError = _googleSignInErrorMessage(e));
+    } finally {
+      if (mounted) setState(() => signingIn = false);
     }
+  }
+
+  static String _googleSignInErrorMessage(Object e) {
+    final raw = e.toString();
+    final lower = raw.toLowerCase();
+    if (raw.contains('ApiException: 10') ||
+        lower.contains('developer_error') ||
+        lower.contains('statuscode=10')) {
+      return 'Google sign-in is not set up for this debug install. '
+          'Add the Android debug SHA-1 in Firebase, or sign in with email.';
+    }
+    if (raw.contains('ApiException: 7') || lower.contains('network_error')) {
+      return 'Network error during Google sign-in. Check connection, or use email.';
+    }
+    if (raw.contains('ApiException: 12500') ||
+        lower.contains('sign_in_failed')) {
+      return 'Google sign-in failed on this device. Try email login, or update Google Play services.';
+    }
+    if (lower.contains('google_server_client_id') ||
+        lower.contains('not configured')) {
+      return 'Google client ID is missing. Use email login, or fix .env GOOGLE_SERVER_CLIENT_ID.';
+    }
+    return 'Google sign-in failed. Try again, or sign in with email.';
   }
 
   @override

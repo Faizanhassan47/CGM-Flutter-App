@@ -795,6 +795,19 @@ class GlucoseCollectionRunner {
     }
     if (dataset != null && !noRealSignal) {
       final anchor = noRealSignal ? null : await _lastLocalAnchor(wearId);
+      final wallNow = DateTime.now();
+      var anchorSeq = anchor?.seq ?? 1;
+      var anchorTs = anchor?.ts ?? activeTime;
+      // Future-dated local max seq (skew/Excel race) must not anchor pocket
+      // fill — that stamps more minutes past wall clock and blocks live BLE.
+      if (anchorTs.toUtc().isAfter(wallNow.toUtc().add(interval * 2))) {
+        DevLog.instance.add(
+          'collect',
+          'Pocket anchor in the future (seq=$anchorSeq ts=${anchorTs.toUtc()}) '
+              '→ realign to wall clock so Excel cannot race ahead of live frames',
+        );
+        anchorTs = wallNow;
+      }
       replayCollector = ReplayGlucoseCollector(
         pipeline: pipeline,
         dataset: dataset,
@@ -802,11 +815,11 @@ class GlucoseCollectionRunner {
         wearId: wearId,
         interval: interval,
         startSeq: await _nextSeq(wearId),
-        anchorSeq: anchor?.seq ?? 1,
-        anchorTs: anchor?.ts ?? activeTime,
+        anchorSeq: anchorSeq,
+        anchorTs: anchorTs,
         // The anchor is the equipment time and the slot is advanced according to the mobile phone clock. The basis is ”the moment when the anchor point is obtained” so that it will not be lost. Excel
         // Minutes ahead that take up real frames；anchor=null time anchor (1, activeTime) This is a mobile phone clock。
-        anchorWallClock: anchor == null ? activeTime : DateTime.now(),
+        anchorWallClock: anchor == null ? activeTime : wallNow,
         shouldSkip: () {
           final t = _lastRealFrameAt;
           return t != null &&

@@ -768,7 +768,14 @@ mixin AuthSessionControllerMixin on AppControllerBase {
             ? 'Server is waking up. Try again in a moment.'
             : e.message;
       } else {
-        error = 'Something went wrong. Please try again.';
+        final raw = '$e'.toLowerCase();
+        error = raw.contains('socket') ||
+                raw.contains('host lookup') ||
+                raw.contains('network') ||
+                raw.contains('connection') ||
+                raw.contains('timeout')
+            ? ApiException.networkMessageFor(e)
+            : 'Something went wrong. Please try again.';
       }
       rethrow;
     } finally {

@@ -203,12 +203,13 @@ abstract final class Endpoints {
   static const sensorUnpairOtp = ApiEndpoint(
     method: 'POST',
     path: 'api/sensor/unpair-otp',
-    purpose: 'Email OTP before permanent sensor unpair',
+    purpose: 'Legacy email OTP for unpair (optional; app no longer requires it)',
+    worksOnNewNode: true,
   );
   static const sensorUnpair = ApiEndpoint(
     method: 'POST',
     path: 'api/sensor/unpair',
-    purpose: 'Permanent sensor removal after confirmation + OTP',
+    purpose: 'Permanent sensor removal after acknowledgements + typed UNPAIR',
   );
 
   // ---------------------------------------------------------------------------

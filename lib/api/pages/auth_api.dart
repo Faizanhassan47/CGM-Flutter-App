@@ -8,18 +8,25 @@ mixin AuthApiMixin on ApiServiceBase {
 
   /// Standard email & password login.
   Future<Map<String, dynamic>> login(String email, String password) async {
-    final response = await _client
-        .post(
-          _uri(ApiRoutes.authLogin),
-          headers: const {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'email': email,
-            'password': password,
-            'rememberMe': true,
-            'deviceInfo': 'Circle Flutter CGM',
-          }),
-        )
-        .timeout(const Duration(seconds: 20));
+    late final http.Response response;
+    try {
+      response = await _client
+          .post(
+            _uri(ApiRoutes.authLogin),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'email': email,
+              'password': password,
+              'rememberMe': true,
+              'deviceInfo': 'Circle Flutter CGM',
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+    } on ApiException {
+      rethrow;
+    } catch (e) {
+      throw ApiException(ApiException.networkMessageFor(e), data: {'cause': '$e'});
+    }
     final data = _decode(response);
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw ApiException(
