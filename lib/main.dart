@@ -6,48 +6,55 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'core/constants/app_config.dart';
 import 'core/constants/app_routes.dart';
 // API path catalog: core/constants/api_routes.dart (used by ApiService).
 import 'core/theme/app_theme.dart';
 import 'core/utils/app_error_report.dart';
+import 'core/utils/app_navigation.dart';
 import 'core/widgets/app_loading.dart';
+import 'core/widgets/component_unavailable.dart';
 import 'features/auth/presentation/email_verification_screen.dart';
 import 'features/auth/presentation/forgot_password_screen.dart';
 import 'features/auth/presentation/login_screen.dart';
 import 'features/auth/presentation/signup_screen.dart';
-import 'screens/alerts/alerts_screen.dart';
-import 'screens/app_update_gate.dart';
-import 'screens/history/history_screen.dart';
-import 'screens/main_shell.dart';
-import 'screens/onboarding/device_onboarding_gate.dart';
-import 'screens/onboarding/device_setup_screen.dart';
-import 'screens/onboarding/pairing_guide_screen.dart';
-import 'screens/onboarding/patient_profile_setup_screen.dart';
-import 'screens/onboarding/welcome_screen.dart';
-import 'screens/profile/diet_assistant_screen.dart';
-import 'screens/profile/family_circle_screen.dart';
-import 'screens/profile/linked_device_screen.dart';
-import 'screens/profile/notification_preferences_screen.dart';
-import 'screens/profile/personal_info_screen.dart';
-import 'screens/profile/profile_screen.dart';
-import 'screens/profile/sleep_monitoring_screen.dart';
-import 'screens/reports/reports_screen.dart';
-import 'screens/wellness/daily_activities_screen.dart';
-import 'screens/wellness/meal_reminders_screen.dart';
-import 'screens/wellness/reminder_settings_screen.dart';
-import 'screens/wellness/water_reminders_screen.dart';
-import 'screens/wellness/wellness_history_screen.dart';
-import 'screens/wellness/wellness_screen.dart';
+import 'features/alerts/presentation/alerts_screen.dart';
+import 'features/shell/presentation/app_update_gate.dart';
+import 'features/history/presentation/history_screen.dart';
+import 'features/shell/presentation/main_shell.dart';
+import 'features/onboarding/presentation/device_onboarding_gate.dart';
+import 'features/onboarding/presentation/device_setup_screen.dart';
+import 'features/onboarding/presentation/pairing_guide_screen.dart';
+import 'features/onboarding/presentation/patient_profile_setup_screen.dart';
+import 'features/onboarding/presentation/welcome_screen.dart';
+import 'features/profile/presentation/diet_assistant_screen.dart';
+import 'features/profile/presentation/family_circle_screen.dart';
+import 'features/profile/presentation/linked_device_screen.dart';
+import 'features/profile/presentation/notification_preferences_screen.dart';
+import 'features/profile/presentation/personal_info_screen.dart';
+import 'features/profile/presentation/profile_screen.dart';
+import 'features/profile/presentation/sleep_monitoring_screen.dart';
+import 'features/reports/presentation/reports_screen.dart';
+import 'features/wellness/presentation/daily_activities_screen.dart';
+import 'features/wellness/presentation/meal_reminders_screen.dart';
+import 'features/wellness/presentation/reminder_settings_screen.dart';
+import 'features/wellness/presentation/water_reminders_screen.dart';
+import 'features/wellness/presentation/wellness_history_screen.dart';
+import 'features/wellness/presentation/wellness_screen.dart';
 import 'services/api_service.dart';
 import 'services/app_update_service.dart';
+import 'services/bluetooth_connection_guard.dart';
 import 'services/notification_service.dart';
 import 'state/app_controller.dart';
 
 Future<void> main() async {
   runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
+    // Required so Android FGS can talk to the main isolate after the app
+    // is backgrounded / relaunched for continuous BLE glucose collection.
+    FlutterForegroundTask.initCommunicationPort();
 
     FlutterError.onError = (FlutterErrorDetails details) {
       if (kDebugMode) {
@@ -61,27 +68,20 @@ Future<void> main() async {
       return true;
     };
 
-    // Patient-facing fallback — never dump stack traces in production UI.
+    // Patient-facing fallback — Reload routes back to Home.
     ErrorWidget.builder = (FlutterErrorDetails details) {
       reportAppError('Widget Build', details.exception, details.stack);
       return const Directionality(
         textDirection: TextDirection.ltr,
-        child: Center(
-          child: Padding(
-            padding: EdgeInsets.all(16),
-            child: Text(
-              'This component is temporarily unavailable.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.grey, fontSize: 14),
-            ),
-          ),
-        ),
+        child: ComponentUnavailableView(),
       );
     };
 
     // Keep decoded image memory bounded on ~2GB RAM phones.
-    PaintingBinding.instance.imageCache.maximumSize = 24;
-    PaintingBinding.instance.imageCache.maximumSizeBytes = 24 << 20;
+    // Tighter in release; slightly higher in debug for hot-reload UX.
+    PaintingBinding.instance.imageCache.maximumSize = kReleaseMode ? 16 : 24;
+    PaintingBinding.instance.imageCache.maximumSizeBytes =
+        kReleaseMode ? 16 << 20 : 24 << 20;
 
     try {
       await AppConfig.load();
@@ -190,12 +190,40 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      // Foreground again — allow global BT dialog; sync adapter.
+      BluetoothConnectionGuard.instance.setAppForeground(true);
       // Wall-clock warmup + offline upload queue continue while app is closed.
       unawaited(() async {
         try {
           await controller.onAppResumed();
         } catch (error, stack) {
           reportAppError('AppController.onAppResumed', error, stack);
+        }
+      }());
+      return;
+    }
+    // Screen lock often hits inactive first — keep FGS/BLE alive without
+    // treating inactive as "background" for the BT-off dialog (system sheets).
+    if (state == AppLifecycleState.inactive) {
+      unawaited(() async {
+        try {
+          await controller.ensureBleBackgroundCollection();
+        } catch (error, stack) {
+          reportAppError('AppController.bleBackground.inactive', error, stack);
+        }
+      }());
+      return;
+    }
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      BluetoothConnectionGuard.instance.setAppForeground(false);
+      // Keep BLE + foreground service alive when the user leaves the UI.
+      unawaited(() async {
+        try {
+          await controller.ensureBleBackgroundCollection();
+        } catch (error, stack) {
+          reportAppError('AppController.bleBackground', error, stack);
         }
       }());
     }
@@ -306,6 +334,7 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Circle',
+      navigatorKey: AppNavigation.navigatorKey,
       debugShowCheckedModeBanner: false,
       theme: AppTheme.themeData.copyWith(
         // Fade-only transitions are cheaper than slide+fade on weak GPUs.

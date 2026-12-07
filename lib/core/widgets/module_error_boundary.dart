@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../utils/app_error_report.dart';
+import '../utils/app_navigation.dart';
+import 'component_unavailable.dart';
 
 /// Isolates a child subtree so a build failure does not take down siblings.
 class ModuleErrorBoundary extends StatefulWidget {
@@ -8,7 +10,7 @@ class ModuleErrorBoundary extends StatefulWidget {
     super.key,
     required this.module,
     required this.child,
-    this.message = 'This section is temporarily unavailable.',
+    this.message = 'This component is temporarily unavailable.',
     this.onRetry,
   });
 
@@ -30,41 +32,21 @@ class _ModuleErrorBoundaryState extends State<ModuleErrorBoundary> {
     if (oldWidget.child != widget.child) _error = null;
   }
 
+  void _reloadHome() {
+    setState(() => _error = null);
+    widget.onRetry?.call();
+    AppNavigation.goHome();
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_error != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.error_outline, color: Colors.grey, size: 36),
-              const SizedBox(height: 12),
-              Text(
-                widget.message,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.grey, fontSize: 14),
-              ),
-              if (widget.onRetry != null) ...[
-                const SizedBox(height: 16),
-                TextButton(
-                  onPressed: () {
-                    setState(() => _error = null);
-                    widget.onRetry!();
-                  },
-                  child: const Text('Try again'),
-                ),
-              ],
-            ],
-          ),
-        ),
+      return ComponentUnavailableView(
+        message: widget.message,
+        onReload: _reloadHome,
       );
     }
 
-    // Catch build errors for this module only via ErrorWidget override scope
-    // is not possible per-subtree; wrap with a builder that reports and
-    // substitutes on exception during child construction helpers.
     return _Guarded(
       module: widget.module,
       onError: (error, stack) {

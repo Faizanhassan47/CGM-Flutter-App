@@ -5,8 +5,9 @@ import '../endpoints.dart';
 abstract final class PatientProfileSetupApis {
   PatientProfileSetupApis._();
 
+  static const me = Endpoints.me;
   static const profilePut = Endpoints.profilePut;
   static const deleteAccount = Endpoints.deleteAccount;
 
-  static const List<ApiEndpoint> all = [profilePut, deleteAccount];
+  static const List<ApiEndpoint> all = [me, profilePut, deleteAccount];
 }

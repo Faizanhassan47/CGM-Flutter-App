@@ -101,13 +101,16 @@ abstract final class Endpoints {
   );
 
   // ---------------------------------------------------------------------------
-  // Profile
+  // Profile / Me
   // ---------------------------------------------------------------------------
-  static const profileGet = ApiEndpoint(
+  /// Current-user ("me") snapshot. Cached locally after login; re-fetch only
+  /// from Profile / Family / Patient Profile Setup screens.
+  static const me = ApiEndpoint(
     method: 'GET',
     path: 'api/Profile',
-    purpose: 'Load patient profile',
+    purpose: 'Load me (current user) profile — cache after login',
   );
+  static const profileGet = me;
   static const profilePut = ApiEndpoint(
     method: 'PUT',
     path: 'api/Profile',
@@ -197,6 +200,11 @@ abstract final class Endpoints {
     path: 'api/sensor/ready',
     purpose: 'Mark session active after BLE ready',
   );
+  static const sensorUnpair = ApiEndpoint(
+    method: 'POST',
+    path: 'api/sensor/unpair',
+    purpose: 'Permanent sensor removal after confirmation',
+  );
 
   // ---------------------------------------------------------------------------
   // Glucose
@@ -214,7 +222,7 @@ abstract final class Endpoints {
   static const glucoseHistory = ApiEndpoint(
     method: 'GET',
     path: 'api/Glucose/history',
-    purpose: 'Paginated history (pageSize max 100)',
+    purpose: 'Paginated history (pageSize 50, load more)',
   );
   static const glucoseSummary = ApiEndpoint(
     method: 'GET',
@@ -547,6 +555,7 @@ abstract final class Endpoints {
     sensorActivate,
     sensorSession,
     sensorReady,
+    sensorUnpair,
     glucoseMeasurement,
     glucoseSyncBulk,
     glucoseHistory,

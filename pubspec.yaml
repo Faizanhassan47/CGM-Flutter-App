@@ -14,11 +14,13 @@ dependencies:
     path: Style
   cgm_sdk:
     path: packages/cgm_sdk
+  flutter_foreground_task: ^8.17.0
   permission_handler: ^11.3.1
   flutter_blue_plus: ^1.35.2
   http: ^1.5.0
   flutter_secure_storage: ^9.2.4
   shared_preferences: ^2.5.3
+  path_provider: ^2.1.5
   mobile_scanner: ^7.1.2
   intl: ^0.20.2
   flutter_svg: ^2.0.17

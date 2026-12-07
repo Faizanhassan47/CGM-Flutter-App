@@ -37,14 +37,17 @@ import 'package:cgm_sdk/src/collection/replay_glucose_collector.dart';
 /// `--dart-define=USE_LINEAR_ALGO=true` Force linear conversion without using true algorithm .so。
 const bool _forceLinearAlgo = bool.fromEnvironment('USE_LINEAR_ALGO');
 
-/// No. [tries] times (from 0 (starting) Waiting before reconnecting：15s、30s、1min，fixed after 2 minute。
-/// The first few rounds are a little denser to catch the moment when the old phone releases the transmitter when changing phones; after that, it must fall back 2 minute，
-/// Continuous scanning will consume the battery of the transmitter and mobile phone.。
+/// Backoff before reconnect after a genuine link drop.
+///
+/// Screen-lock / OEM radio glitches need a **fast** first retry (not 2 minutes).
+/// Cap at 60s so continuous scanning does not drain the transmitter.
 Duration reconnectRetryDelay(int tries) => switch (tries) {
-  0 => const Duration(seconds: 15),
-  1 => const Duration(seconds: 30),
-  2 => const Duration(minutes: 1),
-  _ => const Duration(minutes: 2),
+  0 => const Duration(seconds: 2),
+  1 => const Duration(seconds: 5),
+  2 => const Duration(seconds: 10),
+  3 => const Duration(seconds: 20),
+  4 => const Duration(seconds: 40),
+  _ => const Duration(seconds: 60),
 };
 
 /// `--dart-define=REPLAY_ONLY=true`：Only take option one Excel Playback, skipping real device detection。
@@ -1186,30 +1189,73 @@ class GlucoseCollectionRunner {
     ConnectStatus.hint.value = hint;
   });
 
-  /// The device link is disconnected: If there is no connection, there will be no real current. Stop all collectors immediately.。
-  /// The disconnection gap is caused by the reconnection gap. 0xD3 slave device FLASH Backfill the true value。
+  /// Soft pause after GATT drop: tear down collectors **without** releasing the
+  /// BLE gate / stopping the Android foreground service. Full [_stopImpl]
+  /// (which calls gate.disconnect) made screen-lock glitches wait minutes.
+  Future<void> _pauseCollectorsForReconnect() async {
+    _liveRetryTimer?.cancel();
+    _liveRetryTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _reportingFallbackTimer?.cancel();
+    _reportingFallbackTimer = null;
+    _backfillSweepTimer?.cancel();
+    _backfillSweepTimer = null;
+    await _takeEarlyBuffer();
+    _lastRealFrameAt = null;
+    LinkActivity.reset();
+    _collector?.stop();
+    _liveCollector?.stop();
+    await _pipeline?.dispose();
+    _collector = null;
+    _liveCollector = null;
+    _pipeline = null;
+    _runningParams = null;
+    _runningWearId = null;
+    _runningCalFp = null;
+    // Keep DeviceClockSkew + foreground service + gate handle for fast resume.
+  }
+
+  /// Device link disconnected: pause live output and reconnect immediately.
+  /// Gap frames are backfilled via 0xD3 after the link returns.
   Future<void> _handleLinkLost() => _enqueue(() async {
     if (_liveCollector == null) {
-      return; // It’s not the real machine collection running, it has nothing to do with me
+      return; // Not live collection — ignore
     }
-    BreadcrumbLog.write('Device link disconnected→Stop collection');
+    BreadcrumbLog.write('Device link disconnected→fast reconnect');
     DevLog.instance.add(
       'ble',
-      'Device connection has been disconnected→Stop collection(no longer produces any blood sugar)，2Automatically reconnect after minutes',
+      'Device link lost→pause collectors, reconnect in seconds (FGS kept)',
     );
-    await _stopImpl();
+    await _pauseCollectorsForReconnect();
     ConnectStatus.hint.value = 'Transmitter disconnected,Reconnecting';
+    // Fresh backoff so the first retry is ~2s, not a stale 2-minute timer.
+    _reconnectTries = 0;
     _scheduleReconnectRetry();
-    // iOS Retry while hanging in background Timer Even if you don’t run and scan in the background, it won’t work. Hang up. pending connect
-    // Wait for the device to come back by itself and connect it App wake（Android empty implementation）。
+    // iOS: pending autoConnect while Dart timers may be suspended.
     try {
       await gate?.watchReconnect();
     } catch (e) {
       DevLog.instance.add(
         'ble',
-        'Failed to reconnect while hanging watch(Does not affect scheduled retries): $e',
+        'watchReconnect failed (scheduled retries still run): $e',
       );
     }
+  });
+
+  /// App lifecycle / FGS nudge: cancel pending backoff and reconnect **now**
+  /// if collection is not healthy. No-op when already running.
+  Future<void> nudgeNow() => _enqueue(() async {
+    if (adapterMonitor != null && !adapterMonitor!.isOnNow) return;
+    if (isRunning && _liveCollector != null) {
+      await foregroundService?.ensureRunning();
+      return;
+    }
+    _reconnectTries = 0;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    DevLog.instance.add('ble', 'nudgeNow→ensureRunning (immediate)');
+    await _ensureRunningImpl();
   });
 
   /// Watch reconnected: start normally and reconnect. → 0xD3 Covering the disconnection gap → Resume real-time collection。

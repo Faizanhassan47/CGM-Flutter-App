@@ -5,7 +5,8 @@ import '../endpoints.dart';
 abstract final class FamilyApis {
   FamilyApis._();
 
-  static const profileGet = Endpoints.profileGet;
+  static const me = Endpoints.me;
+  static const profileGet = Endpoints.me;
   static const familyGet = Endpoints.familyGet;
   static const familyMembers = Endpoints.familyMembers;
   static const familyCreate = Endpoints.familyCreate;
