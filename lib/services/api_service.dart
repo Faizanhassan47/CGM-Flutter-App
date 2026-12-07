@@ -9,6 +9,7 @@ import '../api/axios_instance.dart';
 import '../core/constants/app_config.dart';
 import '../core/constants/api_routes.dart';
 import '../core/utils/app_error_report.dart';
+import 'mobile_device_info.dart';
 
 /// Exception thrown for any API communication or validation errors.
 class ApiException implements Exception {
@@ -346,7 +347,9 @@ class ApiService {
   // ===========================================================================
 
   /// Standard email & password login.
+  /// Sends phone fingerprint into Users.LastLoginDeviceInfo (not sensor link).
   Future<Map<String, dynamic>> login(String email, String password) async {
+    final phone = await MobileDeviceInfo.collect();
     final response = await _client
         .post(
           _uri(ApiRoutes.authLogin),
@@ -355,7 +358,8 @@ class ApiService {
             'email': email,
             'password': password,
             'rememberMe': true,
-            'deviceInfo': 'Circle Flutter CGM',
+            'deviceId': phone.deviceId,
+            'deviceInfo': phone.deviceInfo,
           }),
         )
         .timeout(const Duration(seconds: 20));
@@ -378,12 +382,14 @@ class ApiService {
     String? fullName,
     String? photoUrl,
   }) async {
+    final phone = await MobileDeviceInfo.collect();
     final data = await _publicPost(ApiRoutes.authSocial, {
       'provider': provider,
       'idToken': idToken,
       if (fullName != null && fullName.isNotEmpty) 'fullName': fullName,
       if (photoUrl != null && photoUrl.trim().isNotEmpty) 'photoUrl': photoUrl.trim(),
-      'deviceInfo': 'Circle Flutter CGM',
+      'deviceId': phone.deviceId,
+      'deviceInfo': phone.deviceInfo,
     });
     await _saveTokens('${data['accessToken']}', '${data['refreshToken']}');
     return data is Map<String, dynamic> ? data : <String, dynamic>{};
@@ -428,9 +434,12 @@ class ApiService {
     required String email,
     required String code,
   }) async {
+    final phone = await MobileDeviceInfo.collect();
     final data = await _publicPost(ApiRoutes.authVerifyEmail, {
       'email': email,
       'code': code,
+      'deviceId': phone.deviceId,
+      'deviceInfo': phone.deviceInfo,
     });
     final map = _map(data);
     await _saveTokens('${map['accessToken']}', '${map['refreshToken']}');
@@ -619,6 +628,7 @@ class ApiService {
   // ===========================================================================
 
   /// Registers a physical CGM device and returns its record.
+  /// Also sends phone fingerprint so backend can link which mobile connected it.
   Future<Map<String, dynamic>> registerDevice({
     required String deviceName,
     required String deviceType,
@@ -628,6 +638,7 @@ class ApiService {
     int? batteryVoltageMv,
     String? firmwareVersion,
   }) async {
+    final phone = await MobileDeviceInfo.collect();
     final res = await post(ApiRoutes.devicesRegister, {
       'deviceName': deviceName,
       'deviceType': deviceType,
@@ -636,6 +647,8 @@ class ApiService {
       'bleDeviceName': bleDeviceName,
       if (batteryVoltageMv != null) 'batteryVoltageMv': batteryVoltageMv,
       if (firmwareVersion != null) 'firmwareVersion': firmwareVersion,
+      'mobileDeviceId': phone.deviceId,
+      'mobileDeviceInfo': phone.deviceInfo,
     });
     return _map(res);
   }
