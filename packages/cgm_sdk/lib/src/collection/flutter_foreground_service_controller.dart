@@ -18,6 +18,19 @@ class FlutterForegroundServiceController
   /// Resident Notice/Service is unique ID。
   static const int _serviceId = 2001;
 
+  /// Optional app-owned `@pragma('vm:entry-point')` top-level callback.
+  /// When set (Circle app), FGS can flush the glucose upload queue to MySQL
+  /// even after the UI is swiped away. Defaults to SDK keepalive-only.
+  static void Function()? entryPoint;
+
+  /// Avoid stop/start on every ensureRunning once the app entryPoint is live.
+  static bool _entryPointServiceStarted = false;
+
+  /// Bump when FGS options change so a running service is restarted once.
+  /// Gen 2: upload on each sensor reading (no 60s poll).
+  static const int _fgsConfigGen = 2;
+  static int _startedConfigGen = 0;
+
   bool _initialized = false;
 
   bool get _supported => Platform.isAndroid;
@@ -39,7 +52,8 @@ class FlutterForegroundServiceController
       // iOS Not at all start，Give me a place
       iosNotificationOptions: const IOSNotificationOptions(),
       foregroundTaskOptions: ForegroundTaskOptions(
-        // collection/Upload timer in main isolate Run by yourself, no need for periodic callbacks
+        // No timer poll — MySQL sync is triggered when a new sensor reading
+        // is queued (1 min or 5 min devices). FGS keeps the process alive.
         eventAction: ForegroundTaskEventAction.nothing(),
         // Power on/After the upgrade, the service will start (plug-in’s RebootReceiver Only pull when the service was originally running），
         // Pull it up and walk in the same way [_KeepAliveHandler] Decide whether to App call back together
@@ -64,11 +78,21 @@ class FlutterForegroundServiceController
       // collection↔The two states of waiting for unbinding share this notification, and the copywriting has been corrected and the cost has been entered.。
       // onlyAlertOnce=true，Update does not ring or vibrate。
       if (await FlutterForegroundTask.isRunningService) {
-        await FlutterForegroundTask.updateService(
-          notificationTitle: title,
-          notificationText: text,
-        );
-        return;
+        // Restart when entryPoint is first wired, or FGS options gen changed
+        // (e.g. drop 60s poll → on-reading flush).
+        final needsRestart = (entryPoint != null && !_entryPointServiceStarted) ||
+            _startedConfigGen != _fgsConfigGen;
+        if (needsRestart) {
+          try {
+            await FlutterForegroundTask.stopService();
+          } catch (_) {}
+        } else {
+          await FlutterForegroundTask.updateService(
+            notificationTitle: title,
+            notificationText: text,
+          );
+          return;
+        }
       }
       // When the service is restarted by the system, the background isolate Relying on this flag to judge whether ”we should be collecting it in the first place”」，
       // That’s right App recall; turn on/If you don’t wear it, it will disturb people if you shoot it once.。
@@ -82,8 +106,10 @@ class FlutterForegroundServiceController
         serviceId: _serviceId,
         notificationTitle: title,
         notificationText: text,
-        callback: cgmKeepAliveCallback,
+        callback: entryPoint ?? cgmKeepAliveCallback,
       );
+      if (entryPoint != null) _entryPointServiceStarted = true;
+      _startedConfigGen = _fgsConfigGen;
       DevLog.instance.add(
         'ble',
         'The foreground service has been started (background keep-alive collection+upload）',
@@ -110,6 +136,8 @@ class FlutterForegroundServiceController
       await FlutterForegroundTask.saveData(key: _collectingKey, value: false);
       if (await FlutterForegroundTask.isRunningService) {
         await FlutterForegroundTask.stopService();
+        _entryPointServiceStarted = false;
+        _startedConfigGen = 0;
         DevLog.instance.add('ble', 'Front desk service has stopped');
       }
     } catch (e) {
@@ -173,7 +201,9 @@ class _KeepAliveHandler extends TaskHandler {
   }
 
   @override
-  void onRepeatEvent(DateTime timestamp) {}
+  void onRepeatEvent(DateTime timestamp) {
+    // Unused — eventAction is nothing(); upload is reading-triggered.
+  }
 
   @override
   Future<void> onDestroy(DateTime timestamp) async {}

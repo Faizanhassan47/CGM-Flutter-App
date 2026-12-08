@@ -2,13 +2,14 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../core/utils/warmup_trusted_clock.dart';
 import 'circle_local_media_store.dart';
 
 /// Persists login `sensorCooldown` / `sensorSession` under Circle Media/Data
 /// so offline reopen can route to the 2h cooldown screen without the network.
 ///
-/// **Wall clock wins:** once [warmupEndsAt] is in the past, cooldown is over
-/// even if the file still says `inCooldown: true` (no internet needed).
+/// Cooldown end is decided by [WarmupTrustedClock] (monotonic), not phone
+/// wall clock — advancing the clock cannot clear this file early.
 class SensorCooldownStore {
   SensorCooldownStore._();
 
@@ -54,9 +55,11 @@ class SensorCooldownStore {
       final stored = '${map['accountId'] ?? ''}'.trim().toLowerCase();
       if (stored != account) return null;
 
-      // Recompute inCooldown from warmupEndsAt — never trust a stale flag offline.
+      // Only clear when the *trusted* (monotonic) timer is done — never when
+      // the user merely advanced the phone wall clock.
       if (!isInCooldown(map)) {
         await clear(accountId: account);
+        await WarmupTrustedClock.clear();
         return null;
       }
       return map;
@@ -96,13 +99,10 @@ class SensorCooldownStore {
     return DateTime.tryParse('$raw')?.toUtc();
   }
 
-  /// True only while wall-clock [warmupEndsAt] is still in the future.
-  /// Ignores a stale `inCooldown: true` once that time has passed.
+  /// True while trusted warm-up remaining > 0 (ignores phone clock changes).
   static bool isInCooldown(Map<String, dynamic>? payload) {
     if (payload == null) return false;
-    final now = DateTime.now().toUtc();
 
-    DateTime? ends;
     final cooldown =
         payload['sensorCooldown'] is Map
             ? Map<String, dynamic>.from(payload['sensorCooldown'] as Map)
@@ -112,18 +112,19 @@ class SensorCooldownStore {
             ? Map<String, dynamic>.from(payload['sensorSession'] as Map)
             : null;
 
-    ends = warmupEndsAtOf(cooldown) ?? warmupEndsAtOf(session);
-    if (ends != null) {
-      // Absolute end time is source of truth (works offline).
-      return ends.isAfter(now);
+    final ends = warmupEndsAtOf(cooldown) ?? warmupEndsAtOf(session);
+    if (WarmupTrustedClock.hasAnchor || ends != null) {
+      return WarmupTrustedClock.isStillWarming(endsAtUtcFallback: ends);
     }
 
-    // No absolute end — derive from remainingSeconds + savedAt once.
+    // Legacy file without absolute end — remainingSeconds + savedAt once.
     final rem = cooldown?['remainingSeconds'] ?? session?['remainingSeconds'];
     if (rem is num && rem > 0) {
       final saved = DateTime.tryParse('${payload['savedAt'] ?? ''}')?.toUtc();
       if (saved != null) {
-        return saved.add(Duration(seconds: rem.round())).isAfter(now);
+        return WarmupTrustedClock.isStillWarming(
+          endsAtUtcFallback: saved.add(Duration(seconds: rem.round())),
+        );
       }
     }
     return false;
@@ -152,18 +153,17 @@ class SensorCooldownStore {
   }
 
   static int _remainingFromEnds(DateTime? ends) {
-    if (ends == null) return 0;
-    final left = ends.difference(DateTime.now().toUtc()).inSeconds;
-    return left > 0 ? left : 0;
+    return WarmupTrustedClock.remaining(endsAtUtcFallback: ends).inSeconds;
   }
 
-  /// Before writing the file, set `inCooldown` from [warmupEndsAt], not the API flag alone.
+  /// Before writing the file, set `inCooldown` from trusted remaining.
   static Map<String, dynamic>? _normalizeCooldown(
     Map<String, dynamic>? sensorCooldown,
     Map<String, dynamic>? sensorSession,
   ) {
     final ends = warmupEndsAtOf(sensorCooldown) ?? warmupEndsAtOf(sensorSession);
-    final stillWarming = ends != null && ends.isAfter(DateTime.now().toUtc());
+    final stillWarming =
+        WarmupTrustedClock.isStillWarming(endsAtUtcFallback: ends);
     if (sensorCooldown == null && sensorSession == null) {
       return {
         'inCooldown': false,

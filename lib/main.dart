@@ -14,6 +14,8 @@ import 'core/constants/app_routes.dart';
 import 'core/theme/app_theme.dart';
 import 'core/utils/app_error_report.dart';
 import 'core/utils/app_navigation.dart';
+import 'core/utils/trusted_wall_clock.dart';
+import 'core/utils/warmup_trusted_clock.dart';
 import 'core/widgets/app_loading.dart';
 import 'core/widgets/component_unavailable.dart';
 import 'features/auth/presentation/email_verification_screen.dart';
@@ -46,9 +48,21 @@ import 'features/wellness/presentation/wellness_history_screen.dart';
 import 'features/wellness/presentation/wellness_screen.dart';
 import 'services/api_service.dart';
 import 'services/app_update_service.dart';
+import 'services/bluetooth/cgm_fgs_entry.dart';
 import 'services/bluetooth_connection_guard.dart';
+import 'services/glucose/background_glucose_uploader.dart';
 import 'services/notification_service.dart';
 import 'state/app_controller.dart';
+
+/// Set by [CircleApp] so FGS "flush" pokes can use the live controller.
+AppController? _fgsFlushController;
+
+void _onFgsTaskData(Object data) {
+  if (data != 'cgm_flush_uploads') return;
+  final c = _fgsFlushController;
+  if (c == null || !c.authenticated) return;
+  unawaited(c.flushPendingUploads());
+}
 
 Future<void> main() async {
   runZonedGuarded(() async {
@@ -56,6 +70,9 @@ Future<void> main() async {
     // Required so Android FGS can talk to the main isolate after the app
     // is backgrounded / relaunched for continuous BLE glucose collection.
     FlutterForegroundTask.initCommunicationPort();
+    FlutterForegroundTask.addTaskDataCallback(_onFgsTaskData);
+    // App-owned FGS entry: keep-alive + flush on each new sensor reading.
+    FlutterForegroundServiceController.entryPoint = cgmAppFgsEntryPoint;
 
     FlutterError.onError = (FlutterErrorDetails details) {
       if (kDebugMode) {
@@ -86,6 +103,11 @@ Future<void> main() async {
 
     try {
       await AppConfig.load();
+      await WarmupTrustedClock.prime();
+      await TrustedWallClock.prime();
+      // Sensor measureTime uses this clock — phone +2h jumps are ignored.
+      DeviceClockSkew.now = TrustedWallClock.nowLocal;
+      await BackgroundGlucoseUploader.persistApiBaseUrl(AppConfig.apiBaseUrl);
     } catch (error, stack) {
       reportAppError('AppConfig', error, stack);
       runApp(const StartupErrorApp());
@@ -159,6 +181,7 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _fgsFlushController = controller;
     WidgetsBinding.instance.addObserver(this);
     unawaited(_safeInitializeController());
     // Defer store/update check so it does not compete with first Home paint.
@@ -404,6 +427,9 @@ class _CircleAppState extends State<CircleApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (identical(_fgsFlushController, controller)) {
+      _fgsFlushController = null;
+    }
     WidgetsBinding.instance.removeObserver(this);
     controller.dispose();
     CgmSdk.dispose();

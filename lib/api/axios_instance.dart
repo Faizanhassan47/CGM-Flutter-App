@@ -89,6 +89,9 @@ class AxiosInstance {
       Endpoints.glucoseLatest.path,
       Endpoints.sensorsActive.path,
       Endpoints.notificationEndpoints.path,
+      // Server UTC remaining — required so phone clock cannot skip warm-up.
+      Endpoints.sensorSession.path,
+      Endpoints.sensorReady.path,
     ].map(_normalizePath);
     for (final a in allowed) {
       if (p == a || p.startsWith('$a/')) return true;

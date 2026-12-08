@@ -12,5 +12,18 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let messenger = engineBridge.applicationRegistrar.messenger()
+    let channel = FlutterMethodChannel(
+      name: "com.aima.circle/trusted_clock",
+      binaryMessenger: messenger
+    )
+    channel.setMethodCallHandler { call, result in
+      if call.method == "elapsedRealtimeMs" {
+        // systemUptime does not jump when the user changes the wall clock.
+        result(Int(ProcessInfo.processInfo.systemUptime * 1000.0))
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
   }
 }

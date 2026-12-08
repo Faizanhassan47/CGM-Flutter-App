@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class AppConfig {
   const AppConfig._();
@@ -104,6 +105,12 @@ class AppConfig {
     debugPrint(
       '[CONFIG] APP_ENV=$environment → API base URL: $apiBaseUrl',
     );
+
+    // FGS / headless upload isolate reads this when the UI is gone.
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('cgm_api_base_url', apiBaseUrl);
+    } catch (_) {}
   }
 
   static String _normalizeEnv(String raw) {

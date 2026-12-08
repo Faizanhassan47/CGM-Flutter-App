@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 
 import '../../../api/axios_instance.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/trusted_wall_clock.dart';
+import '../../../core/utils/warmup_trusted_clock.dart';
 import '../../../features/home/data/sensor_session_store.dart';
 import '../../../state/app_controller.dart';
 import 'sensor_warmup_card.dart';
@@ -11,8 +13,8 @@ import 'sensor_warmup_card.dart';
 /// Full-screen warm-up gate after login / device setup.
 ///
 /// Shown only for **new** sensors (`sensor_sessions.status = warming_up`).
-/// Network lock: **only** `/api/Auth/*` (login / create account / logout).
-/// Countdown is local from [SensorSessionStore] — no sensor/session HTTP.
+/// Countdown uses [WarmupTrustedClock] (monotonic) + periodic server refresh
+/// so changing the phone clock cannot skip warm-up.
 class SensorWarmupScreen extends StatefulWidget {
   const SensorWarmupScreen({super.key, required this.controller});
 
@@ -24,6 +26,7 @@ class SensorWarmupScreen extends StatefulWidget {
 
 class _SensorWarmupScreenState extends State<SensorWarmupScreen> {
   Timer? _localTick;
+  Timer? _serverTick;
   bool _loggingOut = false;
 
   AppController get c => widget.controller;
@@ -31,25 +34,64 @@ class _SensorWarmupScreenState extends State<SensorWarmupScreen> {
   @override
   void initState() {
     super.initState();
-    // Auth-only (login / register / logout). No sensor or Home APIs.
     AxiosInstance.warmupNetworkLock = true;
-    // Local clock only — when wall time passes, leave warm-up without HTTP.
-    _localTick = Timer.periodic(const Duration(seconds: 30), (_) {
+    unawaited(WarmupTrustedClock.prime());
+    unawaited(_refreshFromServer());
+    // Local monotonic tick — finish only when trusted remaining hits zero.
+    _localTick = Timer.periodic(const Duration(seconds: 5), (_) {
       if (!mounted) return;
-      final end = _endAt;
-      if (end != null && !DateTime.now().isBefore(end)) {
+      final ends = SensorSessionStore.warmupEndsAt(c.activeSensorSession);
+      if (!WarmupTrustedClock.isStillWarming(endsAtUtcFallback: ends)) {
         unawaited(c.finishWarmupLocally());
       }
     });
+    // Re-anchor from server UTC every minute while online.
+    _serverTick = Timer.periodic(const Duration(minutes: 1), (_) {
+      unawaited(_refreshFromServer());
+    });
+  }
+
+  Future<void> _refreshFromServer() async {
+    try {
+      final session = await c.api.getSensorSession();
+      if (!mounted || session == null) return;
+      await c.applyEmbeddedSensorSession(session);
+      // Live API — remainingSeconds: 0 is trusted (server UTC).
+      await WarmupTrustedClock.anchorFromSession(
+        session,
+        accountId: c.userEmail.trim().toLowerCase(),
+        fromServer: true,
+      );
+      // Absolute UTC from server: now ≈ warmupEndsAt − remainingSeconds.
+      final ends = SensorSessionStore.warmupEndsAt(session);
+      final serverRem =
+          session['remainingSeconds'] ?? session['remaining_seconds'];
+      if (ends != null && serverRem is num) {
+        await TrustedWallClock.reanchorFromServerUtc(
+          ends.subtract(Duration(seconds: serverRem.round())),
+        );
+      }
+      final trustedRem = WarmupTrustedClock.remaining(
+        endsAtUtcFallback: SensorSessionStore.warmupEndsAt(session),
+      );
+      if (trustedRem <= Duration.zero) {
+        await c.finishWarmupLocally();
+      }
+    } catch (_) {
+      // Offline — keep monotonic local countdown.
+    }
   }
 
   @override
   void dispose() {
     _localTick?.cancel();
+    _serverTick?.cancel();
     super.dispose();
   }
 
   DateTime? get _endAt {
+    final trustedEnds = WarmupTrustedClock.endsAtUtc?.toLocal();
+    if (trustedEnds != null) return trustedEnds;
     final fromSession =
         SensorSessionStore.warmupEndsAt(c.activeSensorSession)?.toLocal();
     if (fromSession != null) return fromSession;

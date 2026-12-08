@@ -265,16 +265,14 @@ mixin SensorApiMixin on ApiServiceBase {
   /// Rethrows [ApiException] on network / other errors so callers can keep
   /// a local cache only as an offline fallback — never treat 404 as "use cache".
   Future<Map<String, dynamic>?> getSensorSession() async {
-    // Disabled on Flutter: do not hit GET api/sensor/session.
-    // Session comes from local SensorSessionStore / embedded dashboard payload.
-    return null;
-    // try {
-    //   final res = await get(ApiRoutes.sensorSession);
-    //   return res is Map<String, dynamic> ? res : null;
-    // } on ApiException catch (e) {
-    //   if (e.statusCode == 404) return null;
-    //   rethrow;
-    // }
+    // Server UTC remainingSeconds — source of truth vs phone clock tampering.
+    try {
+      final res = await get(ApiRoutes.sensorSession);
+      return res is Map<String, dynamic> ? res : null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
   }
 
   /// Mark warm-up complete after [warmupEndsAt] **and** BLE readiness.

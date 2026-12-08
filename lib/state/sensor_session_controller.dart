@@ -470,9 +470,15 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   ) async {
     if (session == null) {
       await SensorCooldownStore.instance.clear(accountId: _warmupAccountId);
+      await WarmupTrustedClock.clear();
       return;
     }
     final status = '${session['status'] ?? ''}'.toLowerCase();
+    // Re-anchor monotonic timer from server/session remaining (not wall clock).
+    await WarmupTrustedClock.anchorFromSession(
+      session,
+      accountId: _warmupAccountId,
+    );
     final rem = SensorSessionStore.remaining(session);
     final inCooldown = status == 'warming_up' && rem > Duration.zero;
     await SensorCooldownStore.instance.save(
@@ -506,13 +512,17 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
         ? Map<String, dynamic>.from(authRes['sensorSession'] as Map)
         : null;
 
+    await WarmupTrustedClock.anchorFromSession(
+      session ?? cooldown,
+      accountId: _warmupAccountId,
+    );
     await SensorCooldownStore.instance.save(
       accountId: _warmupAccountId,
       sensorCooldown: cooldown,
       sensorSession: session,
     );
 
-    // Wall-clock warmupEndsAt only — ignore a stale API/local inCooldown flag.
+    // Trusted monotonic remaining — ignore phone wall clock.
     final inCooldown = SensorCooldownStore.isInCooldown({
       'sensorCooldown': cooldown,
       'sensorSession': session,
@@ -561,6 +571,7 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   /// Cold start / offline: restore cooldown from Circle Media/Data file.
   @override
   Future<void> restoreLocalSensorCooldown() async {
+    await WarmupTrustedClock.restore(accountId: _warmupAccountId);
     final payload = await SensorCooldownStore.instance.load(
       accountId: _warmupAccountId,
     );
@@ -579,8 +590,9 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       return;
     }
 
-    // 2h already passed while offline — drop cooldown, allow dashboard.
+    // Trusted timer finished while offline — drop cooldown, allow dashboard.
     await SensorCooldownStore.instance.clear(accountId: _warmupAccountId);
+    await WarmupTrustedClock.clear();
     if ('${activeSensorSession?['status'] ?? ''}'.toLowerCase() ==
         'warming_up') {
       activeSensorSession = null;
@@ -809,6 +821,7 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
       'AppController.resume.ble',
       ensureBleBackgroundCollection,
     );
+    await TrustedWallClock.prime();
     await runIsolated('AppController.resume.flushUploads', flushPendingUploads);
     await runIsolated(
       'AppController.resume.warmup',
@@ -841,11 +854,21 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
   }
   /// Clock finished on SensorWarmupScreen — leave UI using local session only.
   /// Server reconcile runs after [warmupNetworkLock] clears.
+  ///
+  /// Uses [WarmupTrustedClock] so changing the phone clock cannot skip this.
   Future<void> finishWarmupLocally() async {
+    await WarmupTrustedClock.prime();
+    final ends = SensorSessionStore.warmupEndsAt(activeSensorSession);
+    if (WarmupTrustedClock.isStillWarming(endsAtUtcFallback: ends)) {
+      debugPrint(
+        '[Warmup] finish blocked — trusted remaining='
+        '${WarmupTrustedClock.remaining(endsAtUtcFallback: ends).inMinutes}m '
+        '(phone clock ignored)',
+      );
+      return;
+    }
+
     final prefs = await SharedPreferences.getInstance();
-    final end = SensorSessionStore.warmupEndsAt(activeSensorSession)?.toLocal() ??
-        _rawWarmupDeadline;
-    if (end != null && DateTime.now().isBefore(end)) return;
 
     if (activeSensorSession != null) {
       final ready = <String, dynamic>{
@@ -859,18 +882,52 @@ mixin SensorSessionControllerMixin on AppControllerBase, GlucoseSyncControllerMi
     } else {
       await _persistSensorCooldownFromSession(null);
     }
+    await WarmupTrustedClock.clear();
     await _clearWarmupPrefs(prefs, cancelNotification: false);
     await _notifySensorReadyIfNeeded(prefs);
+    // Drop readings taken during warm-up — they must not hit MySQL.
+    await _dropWarmupPeriodUploadRows(ends);
     _bumpTelemetry();
     _bumpSession(); // unlocks APIs
     if (authenticated) {
       unawaited(loadActiveDeviceAndSensor());
+      unawaited(flushPendingUploads());
+    }
+  }
+
+  /// Remove queued rows whose measurementTime is still inside warm-up.
+  Future<void> _dropWarmupPeriodUploadRows(DateTime? warmupEndsAtUtc) async {
+    if (warmupEndsAtUtc == null) return;
+    try {
+      final queued = await _readUploadQueue();
+      if (queued.isEmpty) return;
+      final endsMs = warmupEndsAtUtc.toUtc().millisecondsSinceEpoch;
+      final kept = <Map<String, dynamic>>[];
+      var dropped = 0;
+      for (final row in queued) {
+        final raw = row['measurementTime'];
+        final mt = DateTime.tryParse('$raw')?.toUtc();
+        if (mt != null && mt.millisecondsSinceEpoch < endsMs) {
+          dropped++;
+          continue;
+        }
+        kept.add(row);
+      }
+      if (dropped == 0) return;
+      await _writeUploadQueue(kept);
+      debugPrint(
+        '[Warmup] dropped $dropped warm-up-period queue row(s); '
+        'kept ${kept.length}',
+      );
+    } catch (e) {
+      debugPrint('[Warmup] drop warm-up queue rows failed: $e');
     }
   }
 
   Future<void> checkWarmupFinished() async {
-    // Warm-up screen: Auth-only lock — no sensor HTTP; local clock only.
+    // Warm-up screen: finish only when trusted (monotonic) remaining is 0.
     if (AxiosInstance.warmupNetworkLock) {
+      await WarmupTrustedClock.prime();
       await finishWarmupLocally();
       return;
     }

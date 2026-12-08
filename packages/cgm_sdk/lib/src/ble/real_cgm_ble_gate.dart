@@ -1295,7 +1295,11 @@ class RealCgmBleGate implements CgmBleGate {
     for (final r in records) {
       if (r.recordSeq > newest.recordSeq) newest = r;
     }
-    DeviceClockSkew.observe(newest.timestampSec, DateTime.now(), live: false);
+    DeviceClockSkew.observe(
+      newest.timestampSec,
+      DeviceClockSkew.now(),
+      live: false,
+    );
     if (!DeviceClockSkew.isKnown) return;
     for (var i = 0; i < records.length; i++) {
       records[i] = _shift(records[i]);

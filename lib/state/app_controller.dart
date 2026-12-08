@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:cgm_sdk/cgm_sdk.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,17 +12,20 @@ import '../core/constants/app_config.dart';
 import '../core/utils/app_error_report.dart';
 import '../core/utils/ble_connection_status.dart';
 import '../core/utils/device_time.dart';
+import '../core/utils/trusted_wall_clock.dart';
+import '../core/utils/warmup_trusted_clock.dart';
 import '../api/axios_instance.dart';
 import '../services/api_service.dart';
 import '../features/auth/data/google_auth_service.dart';
+import '../services/bluetooth_connection_guard.dart';
+import '../services/glucose/background_glucose_uploader.dart';
+import '../services/glucose_upload_queue_store.dart';
+import '../services/me_store.dart';
 import '../services/notification_service.dart';
 import '../services/realtime_hub_service.dart';
 import '../features/home/data/home_dashboard_model.dart';
 import '../features/home/data/home_repository.dart';
 import '../features/home/data/sensor_session_store.dart';
-import '../services/bluetooth_connection_guard.dart';
-import '../services/glucose_upload_queue_store.dart';
-import '../services/me_store.dart';
 import '../services/system/glucose_thresholds_store.dart';
 import '../services/system/home_last_reading_store.dart';
 import '../services/system/sensor_cooldown_store.dart';
@@ -233,8 +237,10 @@ abstract class AppControllerBase extends ChangeNotifier {
     final sessionWarming = status == 'warming_up' &&
         SensorSessionStore.remaining(activeSensorSession) > Duration.zero;
     // Login / offline cooldown must win over device-setup gate.
+    // Do NOT use pastWarmupBySensorAge here — it trusts phone wall clock and
+    // lets users skip warm-up by advancing the device time.
     if (sessionWarming) {
-      if (knownBleSkipsWarmup || pastWarmupBySensorAge || _sessionAlreadyActive) {
+      if (knownBleSkipsWarmup || _sessionAlreadyActive) {
         return false;
       }
       return true;
@@ -303,18 +309,15 @@ abstract class AppControllerBase extends ChangeNotifier {
     return raw.replaceAll(RegExp(r'[^a-fA-F0-9]'), '').toUpperCase();
   }
 
-  /// BLE/serial already stored in CGMDevices long enough that Home must not
-  /// show the first-wear cooldown (reconnect / login with known hardware).
+  /// BLE/serial already stored as known hardware — skip first-wear cooldown.
+  ///
+  /// Do **not** use `createdAt + DateTime.now()`: advancing the phone clock
+  /// would falsely treat a brand-new sensor as past warm-up.
   bool get knownBleSkipsWarmup {
     final device = activeDevice;
     if (device == null) return false;
     if (device['isKnownDevice'] == true ||
         '${device['isKnownDevice']}'.toLowerCase() == 'true') {
-      return true;
-    }
-    final created = DeviceTime.parseApi(device['createdAt'] ?? device['CreatedAt']);
-    if (created != null &&
-        !DateTime.now().isBefore(created.add(_configuredWarmup))) {
       return true;
     }
     return false;
@@ -423,56 +426,64 @@ abstract class AppControllerBase extends ChangeNotifier {
     return candidates.last;
   }
 
-  /// True while the absolute wall-clock warm-up deadline is still in the future.
+  /// True while trusted warm-up remaining is still > 0 (phone clock ignored).
   bool get isSensorWarming {
     // DB session already active — Home must not stay on warm-up UI.
     if (_sessionAlreadyActive) return false;
     // Known BLE already in CGMDevices — no Home cooldown on reconnect.
     if (knownBleSkipsWarmup) return false;
-    // Day-11 (etc.) sensors: never show 2h countdown just because session API lagged.
-    if (_pastWarmupBySensorAge) return false;
-
-    final end = sensorWarmupEndAt;
-    if (end != null && DateTime.now().isBefore(end)) return true;
-
-    if (latest?.warmup == true) {
-      final sdkEnd = _sdkWarmupDeadline;
-      if (sdkEnd != null && DateTime.now().isBefore(sdkEnd)) return true;
-    }
-    final hwMin = deviceStatus?.warmupRemainingMin ?? 0;
-    if (hwMin > 0) return true;
 
     final status = '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
     if (status == 'warming_up') {
       return SensorSessionStore.remaining(activeSensorSession) > Duration.zero;
     }
+
+    // Day-11 (etc.) sensors: never invent a countdown when session API lagged.
+    if (_pastWarmupBySensorAge) return false;
+
+    final end = sensorWarmupEndAt;
+    if (end != null &&
+        WarmupTrustedClock.isStillWarming(endsAtUtcFallback: end.toUtc())) {
+      return true;
+    }
+
+    if (latest?.warmup == true) {
+      final sdkEnd = _sdkWarmupDeadline;
+      if (sdkEnd != null &&
+          WarmupTrustedClock.isStillWarming(
+            endsAtUtcFallback: sdkEnd.toUtc(),
+          )) {
+        return true;
+      }
+    }
+    final hwMin = deviceStatus?.warmupRemainingMin ?? 0;
+    if (hwMin > 0) return true;
     return false;
   }
 
   /// Warm-up clock finished, but session is still `warming_up` until BLE confirms.
   bool get isAwaitingSensorReady {
-    // Never "await ready" while the device/SDK warm-up clock is still running.
+    // Never "await ready" while the trusted warm-up clock is still running.
     if (isSensorWarming) return false;
-    if (_sessionAlreadyActive ||
-        _pastWarmupBySensorAge ||
-        knownBleSkipsWarmup) {
+    if (_sessionAlreadyActive || knownBleSkipsWarmup) {
       return false;
     }
 
     final status = '${activeSensorSession?['status'] ?? ''}'.toLowerCase();
     if (status == 'active' || status == 'ended') return false;
     if (status == 'warming_up') {
-      final end = SensorSessionStore.warmupEndsAt(activeSensorSession)
-              ?.toLocal() ??
-          _cachedWarmupEndsAt ??
-          _sdkWarmupDeadline;
-      return end != null && !DateTime.now().isBefore(end);
+      // Trusted remaining hit zero — waiting for BLE / server promote.
+      return !WarmupTrustedClock.isStillWarming(
+        endsAtUtcFallback:
+            SensorSessionStore.warmupEndsAt(activeSensorSession),
+      );
     }
-    // Prefs-only fallback after kill: deadline passed, ready API not yet done.
+    if (_pastWarmupBySensorAge) return false;
     final end = _cachedWarmupEndsAt ?? _sdkWarmupDeadline;
     if (end == null) return false;
-    if (DateTime.now().isBefore(end)) return false;
-    // Only wait when SDK still flags warmup — null latest must not block forever.
+    if (WarmupTrustedClock.isStillWarming(endsAtUtcFallback: end.toUtc())) {
+      return false;
+    }
     return latest?.warmup == true;
   }
 
@@ -816,7 +827,9 @@ abstract class AppControllerBase extends ChangeNotifier {
   /// Same conversion Home Live uses: SDK mmol/L â†’ mg/dL.
 
 
-  /// Sensor clock â†’ UTC ISO-8601 at the exact second (no fake milliseconds).
+  /// Sensor clock → UTC ISO-8601 at the exact second (no fake milliseconds).
+  /// [DeviceClockSkew.now] is wired to [TrustedWallClock], so measureTime is
+  /// already on the jump-resistant timeline.
   String _exactMeasurementTimeUtc(GlucoseSample sample) {
     final utc = sample.measuredAt.toUtc();
     return DateTime.utc(

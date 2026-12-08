@@ -7,7 +7,9 @@ import 'package:intl/intl.dart';
 import '../../../core/constants/app_config.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/ui_perf.dart';
-/// Warm-up card with a full local HH:MM:SS countdown (wall-clock based).
+import '../../../core/utils/warmup_trusted_clock.dart';
+
+/// Warm-up card with HH:MM:SS countdown (monotonic — ignores phone clock hacks).
 class SensorWarmupCard extends StatefulWidget {
   const SensorWarmupCard({
     required this.endAt,
@@ -35,10 +37,15 @@ class SensorWarmupCardState extends State<SensorWarmupCard>
     return Duration(minutes: AppConfig.sensorWarmupMinutes.clamp(1, 24 * 60));
   }
 
+  Duration get _trustedLeft => WarmupTrustedClock.remaining(
+        endsAtUtcFallback: widget.endAt.toUtc(),
+      );
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(WarmupTrustedClock.prime());
     _startTicker();
   }
 
@@ -53,7 +60,8 @@ class SensorWarmupCardState extends State<SensorWarmupCard>
 
   void _maybeFinish() {
     if (_finishedNotified) return;
-    if (DateTime.now().toUtc().isBefore(widget.endAt.toUtc())) return;
+    // Monotonic remaining — advancing the phone clock cannot force finish.
+    if (_trustedLeft > Duration.zero) return;
     _finishedNotified = true;
     // Defer so parent rebuilds don't fight an in-progress route transition.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -98,15 +106,15 @@ class SensorWarmupCardState extends State<SensorWarmupCard>
 
   @override
   Widget build(BuildContext context) {
-    final remaining =
-        widget.endAt.toUtc().difference(DateTime.now().toUtc());
-    final left = remaining.isNegative ? Duration.zero : remaining;
+    final left = _trustedLeft;
     final startAt = widget.startedAt?.toLocal() ??
         widget.endAt.subtract(_totalWarmup);
-    final elapsedMs = DateTime.now().difference(startAt).inMilliseconds;
+    final totalMs = _totalWarmup.inMilliseconds.clamp(1, 24 * 60 * 60 * 1000);
     final remainingFraction =
-        (1.0 - (elapsedMs / _totalWarmup.inMilliseconds)).clamp(0.0, 1.0);
-    final readyAt = DateFormat.jm().format(widget.endAt.toLocal());
+        (left.inMilliseconds / totalMs).clamp(0.0, 1.0);
+    final readyAt = DateFormat.jm().format(
+      DateTime.now().add(left).toLocal(),
+    );
     final startedLabel = DateFormat.jm().format(startAt);
     final lowEnd = UiPerf.isLowEndLayout(context);
 

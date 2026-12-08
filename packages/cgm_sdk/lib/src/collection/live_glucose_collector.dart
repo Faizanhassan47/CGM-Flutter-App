@@ -120,7 +120,9 @@ class LiveGlucoseCollector {
       }
       // 0xB0 Once received, it is just measured, and it is the most accurate observation source of device clock deviation. Only frames subscribed to in real time participate in the observation：
       // [ingestBuffered] The frame observation values ​​of batch refeeding are successively smaller. 60 Seconds, comparing them to the deviation will cause each frame to collapse to the same minute and be deduplicated and discarded.。
-      if (realtime) DeviceClockSkew.observe(raw.timestampSec, DateTime.now());
+      if (realtime) {
+        DeviceClockSkew.observe(raw.timestampSec, DeviceClockSkew.now());
+      }
       final rec = DeviceClockSkew.isKnown
           ? GlucoseRecord(
               timestampSec: DeviceClockSkew.toRealSec(raw.timestampSec),

@@ -795,7 +795,7 @@ class GlucoseCollectionRunner {
     }
     if (dataset != null && !noRealSignal) {
       final anchor = noRealSignal ? null : await _lastLocalAnchor(wearId);
-      final wallNow = DateTime.now();
+      final wallNow = DeviceClockSkew.now();
       var anchorSeq = anchor?.seq ?? 1;
       var anchorTs = anchor?.ts ?? activeTime;
       // Future-dated local max seq (skew/Excel race) must not anchor pocket

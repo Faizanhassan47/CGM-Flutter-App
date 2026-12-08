@@ -13,6 +13,10 @@ import 'package:cgm_sdk/src/log/dev_log.dart';
 class DeviceClockSkew {
   DeviceClockSkew._();
 
+  /// Host app may replace this with a jump-resistant clock so phone time
+  /// changes (+2h) do not shift every glucose `measureTime`.
+  static DateTime Function() now = DateTime.now;
+
   /// The jitter between real-time frames is updated after more than this many seconds to avoid jittering a little in each frame and shaking off the minute key for deduplication.。
   static const int _updateThresholdSec = 90;
 

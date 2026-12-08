@@ -216,6 +216,11 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
   Future<void> flushPendingUploads() async {
     if (!authenticated) return;
     if (_uploadQueueFlushing) return;
+    // Product rule: no MySQL inserts during real warm-up (trusted clock).
+    if (needsSensorWarmup || isSensorWarming) {
+      debugPrint('[GLUCOSE-UPLOAD] deferred — still in warm-up');
+      return;
+    }
     // Cheap empty check before DNS probe — do not hit network with nothing to send.
     final pending = await _readUploadQueue();
     if (pending.isEmpty) return;
@@ -1139,7 +1144,7 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
         final row = existing[i];
         bySeq['${row['sensorId']}:${row['sequenceNumber']}'] = i;
       }
-      final receivedAt = DateTime.now().toUtc().toIso8601String();
+      final receivedAt = TrustedWallClock.nowUtc().toIso8601String();
       for (final sample in samples) {
         final mg = displayMgDl(sample);
         if (mg == null) {
@@ -1150,7 +1155,20 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
           }
           continue;
         }
-        final measurementTime = _exactMeasurementTimeUtc(sample);
+        // Trusted timeline (ignores phone +2h). Clamp if still slightly ahead.
+        var measurementTime = _exactMeasurementTimeUtc(sample);
+        final mt = DateTime.tryParse(measurementTime);
+        final nowUtc = TrustedWallClock.nowUtc();
+        if (mt != null && mt.isAfter(nowUtc.add(const Duration(minutes: 2)))) {
+          measurementTime = DateTime.utc(
+            nowUtc.year,
+            nowUtc.month,
+            nowUtc.day,
+            nowUtc.hour,
+            nowUtc.minute,
+            nowUtc.second,
+          ).toIso8601String();
+        }
         final seq = sample.seq & 0xffff;
         final seqKey = '$sensorId:$seq';
         final freshLive = _isFreshLiveSample(sample);
@@ -1180,10 +1198,22 @@ mixin GlucoseSyncControllerMixin on AppControllerBase {
       if (kDebugMode) {
         debugPrint('[GLUCOSE-UPLOAD] queued=${existing.length} (file)');
       }
+      // Next sensor value arrived → push now (1 min / 5 min devices), not on a timer.
       _scheduleBulkUpload(forceNow: true);
+      _pokeBackgroundUploaderOnNewReading();
     } finally {
       gate.complete();
     }
+  }
+
+  /// After a new sample is queued: main-isolate flush already scheduled;
+  /// also nudge the FGS isolate so MySQL sync still runs if the UI isolate
+  /// is restricted / paused after swipe-away.
+  void _pokeBackgroundUploaderOnNewReading() {
+    try {
+      FlutterForegroundTask.sendDataToTask('cgm_flush_uploads');
+    } catch (_) {}
+    unawaited(BackgroundGlucoseUploader.flushOnce());
   }
   Future<void> _flushUploadQueue() async {
     // Push **all** pending rows now in 25-row batches.

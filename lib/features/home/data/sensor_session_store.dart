@@ -3,13 +3,12 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/utils/app_error_report.dart';
+import '../../../core/utils/warmup_trusted_clock.dart';
 
 /// Local persistence for the active [sensor_sessions] warm-up clock.
 ///
-/// Countdown is computed from [warmupEndsAt] — never by polling the API.
-/// While the warm-up screen is showing, the app locks the network to Auth
-/// login / signup / logout only; offer **Log out** on that screen so the user
-/// can leave without waiting for the timer (see SensorWarmupScreen).
+/// Countdown uses [WarmupTrustedClock] (monotonic) so changing the phone
+/// clock cannot skip warm-up. Server `remainingSeconds` re-anchors the timer.
 class SensorSessionStore {
   SensorSessionStore._();
 
@@ -89,12 +88,10 @@ class SensorSessionStore {
     return null;
   }
 
-  /// Remaining warm-up duration from wall clock (UTC).
+  /// Remaining warm-up — monotonic trusted clock (not phone wall clock).
   static Duration remaining(Map<String, dynamic>? session) {
     final ends = warmupEndsAt(session);
-    if (ends == null) return Duration.zero;
-    final left = ends.difference(DateTime.now().toUtc());
-    return left.isNegative ? Duration.zero : left;
+    return WarmupTrustedClock.remaining(endsAtUtcFallback: ends);
   }
 
   static bool isWarmingUp(Map<String, dynamic>? session) {
